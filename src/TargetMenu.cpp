@@ -160,6 +160,9 @@ namespace TargetMenu
 		std::atomic<bool>          g_transitionExpected{ false };
 		std::atomic<std::uint64_t> g_pauseGen{ 0 };
 		double                     g_origMenuX = -99999.0;
+		double                     g_origMenuY = 0.0;
+		double                     g_origMenuScaleX = 100.0;
+		double                     g_origMenuScaleY = 100.0;
 
 		// メニュー切り替えの 1 フレーム間に CursorMenu が閉じて再生成（一瞬中央へ飛ぶ現象）されるのを防ぐ透明メニュー
 		class CursorHoldMenu : public RE::IMenu
@@ -249,39 +252,73 @@ namespace TargetMenu
 			}
 		}
 
-		double ClampMenuLeft(RE::GFxMovieView* a_movie, RE::GFxValue& a_mc, const RE::GFxValue::DisplayInfo& a_info, double a_targetX)
+		// MiniSkirt のメニューを見えている範囲（ステージ座標）に収める。
+		// 1) 箱が見える範囲（上下左右の余白を除く）より広い・高ければ、縦横同じ割合で縮めて画面の中央に置く
+		//    （UI・字体を置き換える MOD や長い訳文で箱が広がる。左右へずらすだけでは収まらない）。
+		// 2) 収まる幅なら、望む位置（左寄せ）から左右どちらの端にもはみ出さない所へ寄せる。
+		//    左へ寄せた結果が元の位置より右になることはしない（狭い画面では中央のまま）。
+		struct MenuFit
+		{
+			double x;
+			double y;
+			double scale;  // 元の大きさに対する割合（1 = そのまま）
+		};
+
+		MenuFit FitMenu(RE::GFxMovieView* a_movie, RE::GFxValue& a_mc, double a_targetX)
 		{
 			constexpr double kEdgeMargin = 24.0;
+			MenuFit          fit{ a_targetX, g_origMenuY, 1.0 };
 			if (!a_movie) {
-				return a_targetX;
+				return fit;
 			}
 			RE::GFxValue bounds;
 			if (!a_mc.Invoke("getBounds", &bounds, nullptr, 0) || !bounds.IsObject()) {
-				return a_targetX;
+				return fit;
 			}
-			RE::GFxValue xMinV, xMaxV;
-			if (!bounds.GetMember("xMin", &xMinV) || !bounds.GetMember("xMax", &xMaxV) || !xMinV.IsNumber() || !xMaxV.IsNumber()) {
-				return a_targetX;
+			RE::GFxValue xMinV, xMaxV, yMinV, yMaxV;
+			if (!bounds.GetMember("xMin", &xMinV) || !bounds.GetMember("xMax", &xMaxV) || !xMinV.IsNumber() || !xMaxV.IsNumber() ||
+				!bounds.GetMember("yMin", &yMinV) || !bounds.GetMember("yMax", &yMaxV) || !yMinV.IsNumber() || !yMaxV.IsNumber()) {
+				return fit;
 			}
-			const double sx = a_info.GetXScale() / 100.0;
+			// getBounds() は自分の座標（拡大前）で返す。元の拡大率を掛けて画面上の幅にする
+			const double sx = g_origMenuScaleX / 100.0;
 			const double localMin = xMinV.GetNumber() * sx;
 			const double localMax = xMaxV.GetNumber() * sx;
+			const double sy = g_origMenuScaleY / 100.0;
+			const double localTop = yMinV.GetNumber() * sy;
+			const double localBottom = yMaxV.GetNumber() * sy;
 			const auto   vis = a_movie->GetVisibleFrameRect();
 			const double visL = vis.left;
 			const double visR = vis.right;
-			double       x = a_targetX;
-			if (x + localMin < visL + kEdgeMargin) {
-				x = visL + kEdgeMargin - localMin;
+			const double visT = vis.top;
+			const double visB = vis.bottom;
+			const double roomW = (visR - visL) - 2.0 * kEdgeMargin;
+			const double roomH = (visB - visT) - 2.0 * kEdgeMargin;
+			const double width = localMax - localMin;
+			const double height = localBottom - localTop;
+			if (roomW > 1.0 && roomH > 1.0 && ((width > roomW && width > 1.0) || (height > roomH && height > 1.0))) {
+				fit.scale = (std::min)(width > 1.0 ? roomW / width : 1.0, height > 1.0 ? roomH / height : 1.0);
+				fit.scale = (std::min)(fit.scale, 1.0);
+				fit.x = (visL + visR) * 0.5 - (localMin + localMax) * 0.5 * fit.scale;
+				fit.y = (visT + visB) * 0.5 - (localTop + localBottom) * 0.5 * fit.scale;
+			} else {
+				double x = a_targetX;
+				if (x + localMin < visL + kEdgeMargin) {
+					x = visL + kEdgeMargin - localMin;
+				}
+				if (x + localMax > visR - kEdgeMargin) {
+					x = visR - kEdgeMargin - localMax;
+				}
+				fit.x = (std::min)(x, g_origMenuX);
 			}
-			// 左へ寄せた結果が元の位置より右になることはしない（狭い画面では中央のまま）
-			x = (std::min)(x, g_origMenuX);
-			static double s_lastLogged = -99999.0;
-			if (std::abs(s_lastLogged - x) > 0.5) {
-				s_lastLogged = x;
-				logger::info("TargetMenu: visible {:.0f}..{:.0f}, menu bounds {:.0f}..{:.0f}, origX {:.0f} -> x {:.0f} (want {:.0f})",
-					visL, visR, localMin, localMax, g_origMenuX, x, a_targetX);
+			static double s_lastX = -99999.0, s_lastScale = -1.0;
+			if (std::abs(s_lastX - fit.x) > 0.5 || std::abs(s_lastScale - fit.scale) > 0.001) {
+				s_lastX = fit.x;
+				s_lastScale = fit.scale;
+				logger::info("TargetMenu: visible {:.0f}..{:.0f} x {:.0f}..{:.0f}, menu bounds {:.0f}..{:.0f} x {:.0f}..{:.0f}, origX {:.0f} -> x {:.0f} y {:.0f} scale {:.2f} (want {:.0f})",
+					visL, visR, visT, visB, localMin, localMax, localTop, localBottom, g_origMenuX, fit.x, fit.y, fit.scale, a_targetX);
 			}
-			return x;
+			return fit;
 		}
 
 		void ApplyMenuOffset(bool a_left, int a_focusIdx = 0)
@@ -305,17 +342,28 @@ namespace TargetMenu
 				return;
 			}
 			const double curX = info.GetX();
+			const double curY = info.GetY();
 			if (g_origMenuX < -90000.0) {
 				g_origMenuX = curX;
+				g_origMenuY = curY;
+				g_origMenuScaleX = info.GetXScale();
+				g_origMenuScaleY = info.GetYScale();
+				if (!(g_origMenuScaleX > 1.0) || !(g_origMenuScaleY > 1.0)) {
+					g_origMenuScaleX = g_origMenuScaleY = 100.0;
+				}
 			}
-			double targetX = a_left ? (g_origMenuX - kMenuShiftLeft) : g_origMenuX;
+			MenuFit fit{ g_origMenuX, g_origMenuY, 1.0 };
 			if (a_left) {
-				// 画面の縦横比（16:10・4:3 等）や UI の拡大率によっては固定のずらし量で左端からはみ出すため、
-				// 見えている範囲（ステージ座標）の左端＋余白より左へは出さない
-				targetX = ClampMenuLeft(menu->uiMovie.get(), mc, info, targetX);
+				// 画面の縦横比（16:10・4:3 等）・UI の拡大率・UI や字体の MOD・訳文の長さによっては、
+				// 固定のずらし量で端からはみ出したり、箱そのものが画面より広くなったりするため、見えている範囲に収める
+				fit = FitMenu(menu->uiMovie.get(), mc, g_origMenuX - kMenuShiftLeft);
 			}
-			if (std::abs(curX - targetX) > 0.5) {
-				info.SetX(targetX);
+			const double scaleX = g_origMenuScaleX * fit.scale;
+			const double scaleY = g_origMenuScaleY * fit.scale;
+			if (std::abs(curX - fit.x) > 0.5 || std::abs(curY - fit.y) > 0.5 || std::abs(info.GetXScale() - scaleX) > 0.01 || std::abs(info.GetYScale() - scaleY) > 0.01) {
+				info.SetX(fit.x);
+				info.SetY(fit.y);
+				info.SetScale(scaleX, scaleY);
 				mc.SetDisplayInfo(info);
 			}
 			if (a_left && a_focusIdx > 0) {
@@ -867,9 +915,9 @@ namespace TargetMenu
 
 			buttons.push_back(std::format("{}: {:.0f}% ({})...", Tr("$MSK_MenuLenLabel", "Length"), res.lengthPct, SourceLabel(res.lengthSource)));
 			actions.push_back(SAct::kLen);
-			buttons.push_back(std::format("{}: {:.0f} ({})...", Tr("$MSK_FlareText", "Skirt flare"), res.flareAngle, SourceLabel(res.flareAngleSource)));
+			buttons.push_back(std::format("{}: {:.0f} ({})...", Tr("$MSK_MenuBtnFlare", "Skirt flare"), res.flareAngle, SourceLabel(res.flareAngleSource)));
 			actions.push_back(SAct::kFlare);
-			buttons.push_back(std::format("{}: {:.0f}% ({})...", Tr("$MSK_FlareStartText", "Flare start (%)"), res.flareStart, SourceLabel(res.flareStartSource)));
+			buttons.push_back(std::format("{}: {:.0f}% ({})...", Tr("$MSK_MenuBtnFlareStart", "Flare start"), res.flareStart, SourceLabel(res.flareStartSource)));
 			actions.push_back(SAct::kFlareStart);
 			buttons.push_back(std::format("{}: {:.0f} ({})...", Tr("$MSK_FlareCurveText", "Curve shape"), res.flareCurve, SourceLabel(res.flareCurveSource)));
 			actions.push_back(SAct::kFlareCurve);
@@ -988,14 +1036,14 @@ namespace TargetMenu
 			if (scopeEnabled) {
 				buttons.push_back(std::format("{}: {} ({})", Tr("$MSK_CutStyleText", "Hem cut"), cutStr, SourceLabel(res.hemStyleSource)));
 				actions.push_back(DAct::kCut);
-				buttons.push_back(std::format("[{}] {} ({})", res.replaceLegs ? "x" : " ", Tr("$MSK_ReplaceLegsText", "Use character's own legs"), SourceLabel(res.replaceLegsSource)));
+				buttons.push_back(std::format("[{}] {} ({})", res.replaceLegs ? "x" : " ", Tr("$MSK_MenuBtnLegs", "Own body legs"), SourceLabel(res.replaceLegsSource)));
 				actions.push_back(DAct::kReplaceLegs);
 				if (res.replaceLegs) {
 					buttons.push_back(std::format("[{}] {} ({})", res.underwear ? "x" : " ", Tr("$MSK_UnderwearText", "Wear underwear"), SourceLabel(res.underwearSource)));
 					actions.push_back(DAct::kUnderwear);
-					buttons.push_back(std::format("{}: {:.1f} ({})...", Tr("$MSK_GapText", "Gap between skirt and legs"), res.skirtGap, SourceLabel(res.skirtGapSource)));
+					buttons.push_back(std::format("{}: {:.1f} ({})...", Tr("$MSK_MenuBtnGap", "Skirt/leg gap"), res.skirtGap, SourceLabel(res.skirtGapSource)));
 					actions.push_back(DAct::kGap);
-					buttons.push_back(std::format("{}: {:.1f} ({})...", Tr("$MSK_GapStiffText", "Gap (skirts that don't sway)"), res.skirtGapNoBone, SourceLabel(res.skirtGapNoBoneSource)));
+					buttons.push_back(std::format("{}: {:.1f} ({})...", Tr("$MSK_MenuBtnGapStiff", "Gap (stiff skirts)"), res.skirtGapNoBone, SourceLabel(res.skirtGapNoBoneSource)));
 					actions.push_back(DAct::kGapStiff);
 				}
 
