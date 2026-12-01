@@ -253,9 +253,9 @@ namespace TargetMenu
 		}
 
 		// MiniSkirt のメニューを見えている範囲（ステージ座標）に収める。
-		// 1) 箱が見える範囲（上下左右の余白を除く）より広い・高ければ、縦横同じ割合で縮めて画面の中央に置く
+		// 1) 箱が見える範囲（上下左右の余白を除く）より広い・高ければ、縦横同じ割合で縮め、縦は画面の中央に置く
 		//    （UI・字体を置き換える MOD や長い訳文で箱が広がる。左右へずらすだけでは収まらない）。
-		// 2) 収まる幅なら、望む位置（左寄せ）から左右どちらの端にもはみ出さない所へ寄せる。
+		// 2) 横は（縮めた後も）望む位置（左寄せ。NPC を見ながら調整するため）から、左右どちらの端にもはみ出さない所へ寄せる。
 		//    左へ寄せた結果が元の位置より右になることはしない（狭い画面では中央のまま）。
 		struct MenuFit
 		{
@@ -299,18 +299,18 @@ namespace TargetMenu
 			if (roomW > 1.0 && roomH > 1.0 && ((width > roomW && width > 1.0) || (height > roomH && height > 1.0))) {
 				fit.scale = (std::min)(width > 1.0 ? roomW / width : 1.0, height > 1.0 ? roomH / height : 1.0);
 				fit.scale = (std::min)(fit.scale, 1.0);
-				fit.x = (visL + visR) * 0.5 - (localMin + localMax) * 0.5 * fit.scale;
 				fit.y = (visT + visB) * 0.5 - (localTop + localBottom) * 0.5 * fit.scale;
-			} else {
-				double x = a_targetX;
-				if (x + localMin < visL + kEdgeMargin) {
-					x = visL + kEdgeMargin - localMin;
-				}
-				if (x + localMax > visR - kEdgeMargin) {
-					x = visR - kEdgeMargin - localMax;
-				}
-				fit.x = (std::min)(x, g_origMenuX);
 			}
+			const double left = localMin * fit.scale;
+			const double right = localMax * fit.scale;
+			double       x = a_targetX;
+			if (x + left < visL + kEdgeMargin) {
+				x = visL + kEdgeMargin - left;
+			}
+			if (x + right > visR - kEdgeMargin) {
+				x = visR - kEdgeMargin - right;
+			}
+			fit.x = (std::min)(x, g_origMenuX);
 			static double s_lastX = -99999.0, s_lastScale = -1.0;
 			if (std::abs(s_lastX - fit.x) > 0.5 || std::abs(s_lastScale - fit.scale) > 0.001) {
 				s_lastX = fit.x;
