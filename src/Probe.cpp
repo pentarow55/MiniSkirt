@@ -565,7 +565,7 @@ namespace Probe
 							maxZ = (std::max)(maxZ, p.z);
 						}
 						const auto r2 = Skirt::Analyze(body, maxZ + 6.0f, 0.0f);  // 自分の上端を腰とみなして、輪か（つながっているか）、脚が分かれているかを見る
-						if ((r2.isSkirt || (r2.reason == "裾が広がらない" && r2.spansCenter)) && maxZ < g_curHem) {
+						if ((r2.isSkirt || (r2.reason == "裾が広がらない" && r2.spansCenter)) && maxZ < g_curHem && !FullLength()) {  // 丈 100% は何も切らない（切り線 z=6 より下の飾りまで消してしまう）
 							trim = true;
 							if (g_dry) logger::info("    裾の飾り: [{}]（輪、上端 z={:.1f} が切り線 {:.0f} より下）→ スカートと同じに切って消す", name, maxZ, g_curHem);
 						} else if (g_armorMode && g_dry && maxZ >= 45.0f && r2.reason.rfind("脚が分かれている", 0) == 0) {
@@ -577,7 +577,7 @@ namespace Probe
 				// 裾の線より下の飾り（部品ごと）: スカートでも肌でもない shape のうち、丸ごと裾の線より下にある部品（リボン・レース）を消す。
 				// shape 全体は腰の上まであって上の「裾の飾り」に入らない物（腰から裾まで小さなリボンが散らばった shape）。
 				// 脚を囲む部品（片脚の筒・両脚の筒。ブーツ・ヒール・脚甲）のある shape からは消さない
-				if (!g_dry && g_cfg.apply && g_cfg.cutCloth && !res.isSkirt && !trim && !isSkin) {
+				if (!g_dry && g_cfg.apply && g_cfg.cutCloth && !FullLength() && !res.isSkirt && !trim && !isSkin) {
 					thread_local std::vector<std::array<std::uint32_t, 3>> tris3;
 					tris3.clear();
 					for (std::uint32_t i = 0; i < part->numPartitions; ++i) {
