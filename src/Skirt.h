@@ -6,11 +6,13 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cctype>
 #include <cmath>
 #include <format>
 #include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 // Windows.h の min / max マクロを無効にする
@@ -449,6 +451,280 @@ namespace Skirt
 	{
 		return std::min(LegTopSide(a_pos, a_waist, -1), LegTopSide(a_pos, a_waist, +1));
 	}
+
+	// ---- 部品（つながった三角形のまとまり）ごとの判定 ----
+	// 1 つの shape に、スカート・脚の筒・リボンなど別の物が部品として入っていることがある。shape 全体でなく部品ごとに見る
+
+	// 骨の種類（名前で分ける）。部品の主な骨を決めるのに使う
+	enum class Bone : std::uint8_t
+	{
+		kPelvis,
+		kThigh,
+		kCalf,
+		kSkirt,
+		kCustom,
+		kOther,  // 標準の体の骨（腕・胸・お尻など、下半身以外）
+		kCount
+	};
+	using BoneWeights = std::array<float, static_cast<std::size_t>(Bone::kCount)>;  // 頂点ごとの、種類ごとの骨の重みの和
+
+	inline Bone BoneKind(std::string_view a_name)
+	{
+		std::string s(a_name);
+		for (auto& c : s) {
+			c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+		}
+		auto has = [&](std::string_view k) { return s.find(k) != std::string::npos; };
+		if (s.rfind("hdtssephysics_autorename_", 0) == 0) {
+			return Bone::kCustom;
+		}
+		if (has("skirt") && has("bone")) {
+			return Bone::kSkirt;
+		}
+		if (has("pelvis") || has("pelv") || has("spine") || has("com") || has("root")) {
+			return Bone::kPelvis;
+		}
+		if (has("thigh")) {
+			return Bone::kThigh;
+		}
+		if (has("calf") || has("foot") || has("toe") || has("ankle")) {
+			return Bone::kCalf;
+		}
+		if (s.rfind("npc ", 0) == 0 || s.rfind("cme ", 0) == 0) {
+			return Bone::kOther;
+		}
+		for (auto k : { "breast", "butt", "belly", "genital", "vagina", "anus", "clitoris", "labia", "scrotum", "penis", "weapon", "quiver", "shield", "hdtsse" }) {
+			if (has(k)) {
+				return Bone::kOther;
+			}
+		}
+		return Bone::kCustom;
+	}
+
+	struct Part
+	{
+		std::vector<std::uint32_t>              verts;  // shape の頂点の番号
+		std::vector<std::array<std::uint32_t, 3>> tris;   // shape の頂点の番号のままの三角形
+		float xmin{ 1e9f }, xmax{ -1e9f }, ymin{ 1e9f }, ymax{ -1e9f }, zmin{ 1e9f }, zmax{ -1e9f };
+
+		float xSpan() const { return xmax - xmin; }
+		float ySpan() const { return ymax - ymin; }
+		float height() const { return zmax - zmin; }
+		bool  oneSided() const { return xmin > -1.0f || xmax < 1.0f; }  // 体の中線（x=0）をまたがない
+	};
+
+	// 三角形を、頂点を共有するまとまり（部品）に分ける。並びは、いちばん小さい頂点の番号の順
+	inline std::vector<Part> Parts(const std::vector<Vec3>& a_pos, const std::vector<std::array<std::uint32_t, 3>>& a_tris)
+	{
+		const auto                 n = static_cast<std::uint32_t>(a_pos.size());
+		std::vector<std::uint32_t> parent(n);
+		for (std::uint32_t v = 0; v < n; ++v) {
+			parent[v] = v;
+		}
+		auto find = [&](std::uint32_t x) {
+			while (parent[x] != x) {
+				parent[x] = parent[parent[x]];
+				x = parent[x];
+			}
+			return x;
+		};
+		for (auto& t : a_tris) {
+			if (t[0] >= n || t[1] >= n || t[2] >= n) {
+				continue;
+			}
+			const auto r0 = find(t[0]), r1 = find(t[1]), r2 = find(t[2]);
+			parent[r1] = r0;
+			parent[find(r2)] = r0;
+		}
+		std::vector<int>  idx(n, -1);
+		std::vector<Part> parts;
+		std::vector<char> used(n, 0);
+		for (auto& t : a_tris) {
+			if (t[0] >= n || t[1] >= n || t[2] >= n) {
+				continue;
+			}
+			const auto r = find(t[0]);
+			if (idx[r] < 0) {
+				idx[r] = static_cast<int>(parts.size());
+				parts.emplace_back();
+			}
+			auto& p = parts[idx[r]];
+			p.tris.push_back(t);
+			for (auto v : t) {
+				if (used[v]) {
+					continue;
+				}
+				used[v] = 1;
+				p.verts.push_back(v);
+				const auto& q = a_pos[v];
+				p.xmin = std::min(p.xmin, q.x);
+				p.xmax = std::max(p.xmax, q.x);
+				p.ymin = std::min(p.ymin, q.y);
+				p.ymax = std::max(p.ymax, q.y);
+				p.zmin = std::min(p.zmin, q.z);
+				p.zmax = std::max(p.zmax, q.z);
+			}
+		}
+		std::sort(parts.begin(), parts.end(), [](const Part& a, const Part& b) {
+			return *std::min_element(a.verts.begin(), a.verts.end()) < *std::min_element(b.verts.begin(), b.verts.end());
+		});
+		return parts;
+	}
+
+	// 部品が自分の中心のまわりをどれだけ囲むか（18 等分した向きのうち、頂点のある向きの数）。
+	// 高さの真ん中 ±8 の頂点で見る（6 個未満なら全部）。脚を囲む筒は 13 以上、片側に垂れた布は少ない
+	inline int SelfCoverage(const std::vector<Vec3>& a_pos, const Part& a_part)
+	{
+		constexpr int kBins = 18;
+		const float   zm = 0.5f * (a_part.zmin + a_part.zmax);
+		std::vector<std::uint32_t> sub;
+		for (auto v : a_part.verts) {
+			if (a_pos[v].z >= zm - 8.0f && a_pos[v].z <= zm + 8.0f) {
+				sub.push_back(v);
+			}
+		}
+		if (sub.size() < 6) {
+			sub = a_part.verts;
+		}
+		if (sub.empty()) {
+			return 0;
+		}
+		double cx = 0.0, cy = 0.0;
+		for (auto v : sub) {
+			cx += a_pos[v].x;
+			cy += a_pos[v].y;
+		}
+		cx /= static_cast<double>(sub.size());
+		cy /= static_cast<double>(sub.size());
+		constexpr double kPi = 3.14159265358979323846;
+		bool             bin[kBins]{};
+		for (auto v : sub) {
+			const double a = std::atan2(a_pos[v].y - cy, a_pos[v].x - cx);
+			int          b = static_cast<int>(std::floor((a + kPi) / (2.0 * kPi) * kBins)) % kBins;
+			bin[b < 0 ? b + kBins : b] = true;
+		}
+		int c = 0;
+		for (bool b : bin) {
+			c += b ? 1 : 0;
+		}
+		return c;
+	}
+
+	// 部品の主な骨（重みの和がいちばん大きい種類）。重みが無ければ kCount
+	inline Bone MainBone(const Part& a_part, const std::vector<BoneWeights>& a_w)
+	{
+		BoneWeights sum{};
+		for (auto v : a_part.verts) {
+			if (v < a_w.size()) {
+				for (std::size_t k = 0; k < sum.size(); ++k) {
+					sum[k] += a_w[v][k];
+				}
+			}
+		}
+		std::size_t best = 0;
+		for (std::size_t k = 1; k < sum.size(); ++k) {
+			if (sum[k] > sum[best]) {
+				best = k;
+			}
+		}
+		return sum[best] > 0.0f ? static_cast<Bone>(best) : Bone::kCount;
+	}
+
+	// 部品の高さの真ん中 ±8 の頂点の、横（x, y）の中心（SelfCoverage と同じ頂点で見る）
+	inline std::array<float, 2> MidCenter(const std::vector<Vec3>& a_pos, const Part& a_part)
+	{
+		const float zm = 0.5f * (a_part.zmin + a_part.zmax);
+		double      cx = 0.0, cy = 0.0, ax = 0.0, ay = 0.0;
+		std::size_t n = 0;
+		for (auto v : a_part.verts) {
+			ax += a_pos[v].x;
+			ay += a_pos[v].y;
+			if (a_pos[v].z >= zm - 8.0f && a_pos[v].z <= zm + 8.0f) {
+				cx += a_pos[v].x;
+				cy += a_pos[v].y;
+				++n;
+			}
+		}
+		if (n < 6) {
+			n = a_part.verts.size();
+			cx = ax;
+			cy = ay;
+		}
+		return n ? std::array<float, 2>{ static_cast<float>(cx / n), static_cast<float>(cy / n) } : std::array<float, 2>{ 0.0f, 0.0f };
+	}
+
+	// 標準の骨格の脚の軸（太ももの骨の根元 z 68.9 とふくらはぎの骨の根元 z 33.5 を結ぶ線）の、高さ a_z での横の位置。a_side: -1 = 左（x<0）、+1 = 右
+	inline std::array<float, 2> LegAxis(float a_z, float a_side)
+	{
+		const float t = std::clamp((68.91f - a_z) / (68.91f - 33.51f), 0.0f, 1.0f);
+		return { a_side * (6.62f + (10.12f - 6.62f) * t), -1.31f * t };
+	}
+
+	// 片脚の筒の、形の大きさだけの条件（骨の重み・囲みを見る前に外す）
+	inline bool LegTubeShape(const Part& a_part)
+	{
+		return a_part.oneSided() && a_part.verts.size() >= 60 && a_part.zmax > 50.0f && a_part.zmin < 40.0f && a_part.height() >= 15.0f && a_part.xSpan() <= 20.0f &&
+		       a_part.ySpan() <= 18.0f;
+	}
+
+	// 片脚だけを囲む筒（腰まで届かない、左右別のズボンの脚。チャップス・ローブの中の脚の筒）。
+	// 中線をまたがず、自分の中心を 12/18 以上囲み、太もも〜すねの高さにあって、脚 1 本ほどの太さ（x 20・y 18 以下）。
+	// 囲みは NPC の体重で形が混ざると 1 つ減ることがある（Common Clothes の robes002: 体重 100 の形で 13、ゲームで 12）
+	// 主な骨が太もも／ふくらはぎ。中心が脚の軸から 6 以内（中に脚が通る。本物の筒は 3 以内。腰の横の曲がった板は 9 ほど離れる）。
+	// 左右に分かれたスカートの半分（y 22 以上）や細い縁取り（頂点が少ない）は当たらない
+	inline bool SingleLegTube(const std::vector<Vec3>& a_pos, const Part& a_part, const std::vector<BoneWeights>& a_w)
+	{
+		if (!LegTubeShape(a_part)) {
+			return false;
+		}
+		const auto b = MainBone(a_part, a_w);
+		if (b != Bone::kThigh && b != Bone::kCalf) {
+			return false;
+		}
+		const auto c = MidCenter(a_pos, a_part);
+		const auto axis = LegAxis(0.5f * (a_part.zmin + a_part.zmax), c[0] < 0.0f ? -1.0f : 1.0f);
+		if (std::hypot(c[0] - axis[0], c[1] - axis[1]) > 6.0f) {
+			return false;
+		}
+		return SelfCoverage(a_pos, a_part) >= 12;
+	}
+
+	// 脚を囲む部品か（片脚の筒: 中線をまたがず自分の中心を 11/18 以上囲み、足首ほどの太さ（幅・奥行き 4 以上）がある。または両脚の筒）。
+	// ブーツ・ヒール・靴・サンダル・足首に巻いたリボン・ストッキング・脚甲
+	inline bool HoldsLeg(const std::vector<Vec3>& a_pos, const Part& a_part, float a_waist)
+	{
+		if (a_part.verts.size() >= 12 && a_part.xSpan() >= 4.0f && a_part.ySpan() >= 4.0f && a_part.oneSided() && SelfCoverage(a_pos, a_part) >= 11) {
+			return true;
+		}
+		return LegTubes(a_pos, a_part.tris, a_waist);
+	}
+
+	// 裾の線より下の飾り（リボン・レースなど）として消してよい部品の番号（a_parts の中の）。丸ごと a_hem より下にあり、自分のまわりを囲まない部品。
+	// 脚を囲む部品があれば、その shape からは消さない（ブーツ・靴の留め金・ひもなど、本体とつながらない小さな部品まで消えるため）
+	inline std::vector<std::size_t> BelowHemOrnaments(const std::vector<Vec3>& a_pos, const std::vector<Part>& a_parts, float a_hem, float a_waist)
+	{
+		std::vector<std::size_t> out;
+		for (std::size_t i = 0; i < a_parts.size(); ++i) {
+			const auto& p = a_parts[i];
+			// 小さくても自分のまわりを囲む部品（サンダルの底・靴のつま先など）は消さない
+			if (p.zmax < a_hem && !(p.oneSided() && SelfCoverage(a_pos, p) >= 11)) {
+				out.push_back(i);
+			}
+		}
+		if (out.empty()) {
+			return out;
+		}
+		for (const auto& p : a_parts) {
+			if (HoldsLeg(a_pos, p, a_waist)) {
+				return {};
+			}
+		}
+		return out;
+	}
+
+	// 腰より下の部品が袖か: 腕の骨（Arm・Forearm・Hand）の重みの平均が 0.5 以上。
+	// 形（片側にある）では決めない。横に大きく広がるドレスの左右の裾レースは片側にあるが、腕の重みが無い
+	inline bool SleevePart(std::size_t a_n, float a_armSum) { return a_n >= 8 && a_armSum / static_cast<float>(a_n) >= 0.5f; }
 
 	// 腰より下を縦に縮め、裾が a_hem の高さに来るようにする。もう短いものは変えない。戻り値: 縮めたあとの裾の高さ（縮めなければ元の裾）
 	// a_sleeve（頂点ごとの袖の度合い。省略可）: 0.5 以上の頂点は裾の高さの基準に入れず、度合いの分だけ動かさない

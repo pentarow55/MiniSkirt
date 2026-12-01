@@ -382,6 +382,12 @@ namespace Probe
 				logger::info("  [{}] 皮の構造体が前提と合わないので処理しない（{}）", name, why);
 				return;
 			}
+			// シェーダーの無い shape は描かれない（SMP の当たり用の VirtualBody・VirtualLegs など）。服として数えない
+			// （脚を囲む当たり用の形を見てズボンと判定し、服ごと外していた）
+			if (!rd.shaderProperty) {
+				if (g_dry) logger::info("  [{}] シェーダーが無い（描かれない当たり用など）→ 服として見ない", name);
+				return;
+			}
 			auto part = skin->skinPartition.get();
 			if (g_dry) logger::info("  [{}] 区画 {} 個、頂点 {}、rendererData={}", name, part->numPartitions, part->vertexCount,
 				static_cast<const void*>(rd.rendererData));
@@ -502,7 +508,7 @@ namespace Probe
 				// すでにズボンと分かっている時と、形の判定で早く外れた shape（腰まで届かない・腰より下が短いなど。筒も作れない）は見ない
 				const bool early = res.reason.rfind("頂点なし", 0) == 0 || res.reason.rfind("腰より下の頂点が少ない", 0) == 0 ||
 				                   res.reason.rfind("腰から裾までが短い", 0) == 0 || res.reason.rfind("腰まで届かない", 0) == 0;
-				if (g_dry && !isSkin && !g_pants && !early && buf == *bufs.begin()) {
+				if (g_dry && !isSkin && !g_pants && buf == *bufs.begin()) {
 					const auto                                              tTubes = std::chrono::steady_clock::now();
 					thread_local std::vector<std::array<std::uint32_t, 3>> tris;  // 確保し直さず使い回す
 					tris.clear();
@@ -519,17 +525,39 @@ namespace Probe
 							}
 						}
 					}
-					const bool tubes = Skirt::LegTubes(pos, tris, g_cfg.waist);
-					g_usTubes += UsSince(tTubes);
+					const bool tubes = !early && Skirt::LegTubes(pos, tris, g_cfg.waist);
 					if (tubes) {
 						g_pants = true;
 						logger::info("    {}: [{}] の中に片脚ずつ囲む筒がある（ズボン）→ この{}は対象外", g_armorMode ? "鎧" : "服", name, g_armorMode ? "鎧" : "服");
+					} else {
+						// 左右別の脚の筒（腰まで届かない shape・部品でも見る。上着の裾の下の脚の筒、チャップスなど）。
+						// 腰で左右 2 本そろう形しか見ない LegTubes では見つからない
+						std::vector<Skirt::BoneWeights> bw;
+						for (const auto& pt : Skirt::Parts(pos, tris)) {
+							if (!Skirt::LegTubeShape(pt)) {
+								continue;  // 骨の重みを読む前に、形だけで外れる物を外す
+							}
+							if (bw.empty()) {
+								bw = Band::BoneWeights(a_geo, buf);
+							}
+							if (Skirt::SingleLegTube(pos, pt, bw)) {
+								g_pants = true;
+								logger::info("    {}: [{}] に片脚を囲む筒がある（頂点 {}、幅 {:.1f}×{:.1f}、z {:.1f}〜{:.1f}）→ ズボン。この{}は対象外", g_armorMode ? "鎧" : "服",
+									name, pt.verts.size(), pt.xSpan(), pt.ySpan(), pt.zmin, pt.zmax, g_armorMode ? "鎧" : "服");
+								break;
+							}
+							const auto c = Skirt::MidCenter(pos, pt);
+							logger::info("    [{}] の片側の部品は片脚の筒でない（頂点 {}、幅 {:.1f}×{:.1f}、z {:.1f}〜{:.1f}、中心 ({:.1f}, {:.1f})、囲み {}/18、骨 {}）", name, pt.verts.size(),
+								pt.xSpan(), pt.ySpan(), pt.zmin, pt.zmax, c[0], c[1], Skirt::SelfCoverage(pos, pt), static_cast<int>(Skirt::MainBone(pt, bw)));
+						}
 					}
+					g_usTubes += UsSince(tTubes);
 				}
 				// 裾の飾り（毛皮の縁取り・スカート裾のレースやトリムなど）: 腰まで届かず、まるごと切り線（裾の目標）より下にある、肌でない輪の部品。
 				// スカートだけ切ると、切った裾の下に取り残されて宙に浮くので、スカートと同じ切り方で全部消す（スカートがある衣装のときだけ切られる）。
 				// 脚が分かれた部品（ストッキング・脚甲など）は輪でないため消さない。鎧で膝より上まである脚甲なら鎧ごと対象外にする
 				bool trim = false;
+				std::vector<float> keep;  // 一部の部品だけ消すとき: 消さない頂点を 1 にした印（切るときに袖の印の代わりに渡す）
 				if (g_cfg.apply && !res.isSkirt && res.reason.rfind("腰まで届かない", 0) == 0 && !body.empty()) {
 					if (!isSkin) {
 						float maxZ = -1e9f;
@@ -544,6 +572,42 @@ namespace Probe
 							g_pants = true;
 							logger::info("    鎧: [{}] は肌でなく脚が分かれている（脚甲など、上端 z={:.1f}）→ この鎧は対象外", name, maxZ);
 						}
+					}
+				}
+				// 裾の線より下の飾り（部品ごと）: スカートでも肌でもない shape のうち、丸ごと裾の線より下にある部品（リボン・レース）を消す。
+				// shape 全体は腰の上まであって上の「裾の飾り」に入らない物（腰から裾まで小さなリボンが散らばった shape）。
+				// 脚を囲む部品（片脚の筒・両脚の筒。ブーツ・ヒール・脚甲）のある shape からは消さない
+				if (!g_dry && g_cfg.apply && g_cfg.cutCloth && !res.isSkirt && !trim && !isSkin) {
+					thread_local std::vector<std::array<std::uint32_t, 3>> tris3;
+					tris3.clear();
+					for (std::uint32_t i = 0; i < part->numPartitions; ++i) {
+						auto& p = part->partitions[i];
+						if (!p.buffData || !p.buffData->rawIndexData) {
+							continue;
+						}
+						const auto* ix = p.buffData->rawIndexData;
+						for (std::uint32_t t = 0; t < p.triangles; ++t) {
+							const std::uint32_t a = ix[t * 3], b = ix[t * 3 + 1], c = ix[t * 3 + 2];
+							if (a < n && b < n && c < n && sleeve[a] < 0.5f && sleeve[b] < 0.5f && sleeve[c] < 0.5f) {
+								tris3.push_back({ a, b, c });
+							}
+						}
+					}
+					int        nParts = 0, nVerts = 0;
+					const auto parts = Skirt::Parts(pos, tris3);
+					for (const auto i : Skirt::BelowHemOrnaments(pos, parts, g_curHem, g_cfg.waist)) {
+						if (keep.empty()) {
+							keep.assign(n, 1.0f);
+						}
+						for (auto v : parts[i].verts) {
+							keep[v] = 0.0f;
+						}
+						++nParts;
+						nVerts += static_cast<int>(parts[i].verts.size());
+					}
+					if (nParts) {
+						trim = true;
+						logger::info("    裾の飾り: [{}] の部品 {} 個（頂点 {}）が丸ごと切り線 {:.0f} より下 → 消す", name, nParts, nVerts, g_curHem);
 					}
 				}
 				if ((!res.isSkirt && !trim) || !g_cfg.apply) {
@@ -589,7 +653,7 @@ namespace Probe
 					hemNew = res.hemZ;
 				} else if (g_cfg.cutCloth) {
 					// 縮めず、裾より下の布を切る（重みは動かさないので写し替えも要らない）。CPU 側の頂点は CutCloth が直接書く
-					hemNew = Band::CutCloth(a_geo, buf, g_curHem, sleeve, ent.dead, g_curHemStyle);
+					hemNew = Band::CutCloth(a_geo, buf, g_curHem, keep.empty() ? sleeve : keep, ent.dead, g_curHemStyle);
 					pos.clear();
 				} else {
 					const auto pos0 = pos;

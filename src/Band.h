@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Skirt.h"
+
 namespace Band
 {
 	// スカートを縮めた NPC に、裸の体（そのNPCの skin の体 nif）の帯（足首〜上端）を足して、スカート下の脚を補う
@@ -32,9 +34,11 @@ namespace Band
 	// （NiAVObject::local.translate。回転・拡大があるときは 0）。
 	// 判定・丈・A ライン・押し出しは、この座標で見て、書き戻すときに引く
 	std::array<float, 3> FrameOffset(RE::BSGeometry* a_geo);
-	// 頂点の写しごとの袖の度合い（0〜1）。腕の骨の重み、または腰より下の布のまとまり（つながった三角形）が片側に寄っていて体の外にある（垂れた袖）なら 1。
+	// 頂点の写しごとの袖の度合い（0〜1）。腕の骨の重み。腰より下の布のまとまり（つながった三角形）は、腕の骨の重みの平均が 0.5 以上なら全部 1。
 	// 失敗したら空
 	std::vector<float> SleeveMask(RE::BSGeometry* a_geo, RE::BSGraphics::TriShape* a_buf, float a_waist);
+	// 頂点の写しごとの、骨の種類（Skirt::BoneKind）ごとの重みの和。皮の骨が無ければ空
+	std::vector<Skirt::BoneWeights> BoneWeights(RE::BSGeometry* a_geo, RE::BSGraphics::TriShape* a_buf);
 	// スカートの中を覗くと黒く見える「下向きの水平な面」（法線の z が a_nz 未満で、3 頂点とも腰より下の三角形）を、3 頂点を重ねて面積 0 にする。
 	// 縮めても面の向きは変わらないので、縮める前に呼ぶ。同じ位置・同じ骨の重みになるので、そのあとの縮め・広げ・押し出しでも重なったまま。戻り値: 対象の三角形の数
 	int WeldCeiling(RE::BSGeometry* a_geo, RE::BSGraphics::TriShape* a_buf, float a_waist, float a_nz, const std::vector<float>& a_sleeve);

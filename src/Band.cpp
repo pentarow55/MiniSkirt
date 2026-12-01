@@ -2408,9 +2408,7 @@ namespace Band
 		int sleeveComps = 0;
 		std::map<std::uint32_t, bool> isSleeve;
 		for (auto& [r, c] : comps) {
-			const bool oneSided = c.xmin > 8.0f || c.xmax < -8.0f;
-			const bool armic = c.n > 0 && c.arm / c.n >= 0.5f;
-			isSleeve[r] = c.n >= 8 && (oneSided || armic);
+			isSleeve[r] = Skirt::SleevePart(static_cast<std::size_t>(c.n), c.arm);
 			sleeveComps += isSleeve[r] ? 1 : 0;
 		}
 		int total = 0;
@@ -2422,6 +2420,43 @@ namespace Band
 		}
 		logger::info("    袖: [{}] 袖として外す頂点 {} 個（腰より下のまとまり {} 個のうち袖 {} 個）", a_geo->name.c_str(), total, comps.size(), sleeveComps);
 		return a;
+	}
+
+	std::vector<Skirt::BoneWeights> BoneWeights(RE::BSGeometry* a_geo, RE::BSGraphics::TriShape* a_buf)
+	{
+		auto skin = a_geo->GetGeometryRuntimeData().skinInstance.get();
+		auto part = skin ? skin->skinPartition.get() : nullptr;
+		if (!part || !skin->skinData || !skin->bones || !a_buf || !a_buf->rawVertexData ||
+			!a_buf->vertexDesc.HasFlag(RE::BSGraphics::Vertex::VF_SKINNED)) {
+			return {};
+		}
+		const auto nb = skin->skinData->GetBoneCount();
+		std::vector<Skirt::Bone> kind(nb, Skirt::Bone::kCount);
+		for (std::uint32_t i = 0; i < nb; ++i) {
+			if (auto b = skin->bones[i]; b && b->name.c_str()) {
+				kind[i] = Skirt::BoneKind(b->name.c_str());
+			}
+		}
+		const auto n = part->vertexCount;
+		const auto stride = a_buf->vertexDesc.GetSize();
+		const auto off = a_buf->vertexDesc.GetAttributeOffset(RE::BSGraphics::Vertex::VA_SKINNING);
+		if (off + 12 > stride) {
+			return {};
+		}
+		std::vector<Skirt::BoneWeights> w(n, Skirt::BoneWeights{});
+		for (std::uint32_t v = 0; v < n; ++v) {
+			const auto* vp = a_buf->rawVertexData + static_cast<std::size_t>(v) * stride;
+			for (int k = 0; k < 4; ++k) {
+				std::uint16_t h;
+				std::memcpy(&h, vp + off + k * 2, 2);
+				const auto  li = vp[off + 8 + k];
+				const float x = HalfToFloat(h);
+				if (x > 0.0f && li < nb && kind[li] != Skirt::Bone::kCount) {
+					w[v][static_cast<std::size_t>(kind[li])] += x;
+				}
+			}
+		}
+		return w;
 	}
 
 	int WeldCeiling(RE::BSGeometry* a_geo, RE::BSGraphics::TriShape* a_buf, float a_waist, float a_nz, const std::vector<float>& a_sleeve)
