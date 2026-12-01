@@ -249,6 +249,41 @@ namespace TargetMenu
 			}
 		}
 
+		double ClampMenuLeft(RE::GFxMovieView* a_movie, RE::GFxValue& a_mc, const RE::GFxValue::DisplayInfo& a_info, double a_targetX)
+		{
+			constexpr double kEdgeMargin = 24.0;
+			if (!a_movie) {
+				return a_targetX;
+			}
+			RE::GFxValue bounds;
+			if (!a_mc.Invoke("getBounds", &bounds, nullptr, 0) || !bounds.IsObject()) {
+				return a_targetX;
+			}
+			RE::GFxValue xMinV, xMaxV;
+			if (!bounds.GetMember("xMin", &xMinV) || !bounds.GetMember("xMax", &xMaxV) || !xMinV.IsNumber() || !xMaxV.IsNumber()) {
+				return a_targetX;
+			}
+			const double sx = a_info.GetXScale() / 100.0;
+			const double localMin = xMinV.GetNumber() * sx;
+			const double localMax = xMaxV.GetNumber() * sx;
+			const auto   vis = a_movie->GetVisibleFrameRect();
+			const double visL = vis.left;
+			const double visR = vis.right;
+			double       x = a_targetX;
+			if (x + localMin < visL + kEdgeMargin) {
+				x = visL + kEdgeMargin - localMin;
+			}
+			// 左へ寄せた結果が元の位置より右になることはしない（狭い画面では中央のまま）
+			x = (std::min)(x, g_origMenuX);
+			static double s_lastLogged = -99999.0;
+			if (std::abs(s_lastLogged - x) > 0.5) {
+				s_lastLogged = x;
+				logger::info("TargetMenu: visible {:.0f}..{:.0f}, menu bounds {:.0f}..{:.0f}, origX {:.0f} -> x {:.0f} (want {:.0f})",
+					visL, visR, localMin, localMax, g_origMenuX, x, a_targetX);
+			}
+			return x;
+		}
+
 		void ApplyMenuOffset(bool a_left, int a_focusIdx = 0)
 		{
 			auto ui = RE::UI::GetSingleton();
@@ -273,7 +308,12 @@ namespace TargetMenu
 			if (g_origMenuX < -90000.0) {
 				g_origMenuX = curX;
 			}
-			const double targetX = a_left ? (g_origMenuX - kMenuShiftLeft) : g_origMenuX;
+			double targetX = a_left ? (g_origMenuX - kMenuShiftLeft) : g_origMenuX;
+			if (a_left) {
+				// 画面の縦横比（16:10・4:3 等）や UI の拡大率によっては固定のずらし量で左端からはみ出すため、
+				// 見えている範囲（ステージ座標）の左端＋余白より左へは出さない
+				targetX = ClampMenuLeft(menu->uiMovie.get(), mc, info, targetX);
+			}
 			if (std::abs(curX - targetX) > 0.5) {
 				info.SetX(targetX);
 				mc.SetDisplayInfo(info);
