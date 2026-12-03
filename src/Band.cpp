@@ -181,11 +181,11 @@ namespace Band
 				}
 			}
 		}
-		logger::info("  帯: {}ので、付けた帯を外した（{} 個）", a_why, n);
+		logger::debug("  帯: {}ので、付けた帯を外した（{} 個）", a_why, n);
 		g_state.erase(it);
 	}
 
-	Status Check(RE::Actor* a_actor)
+	Status Check(RE::Actor* a_actor, bool a_checkMorph)
 	{
 		Status st;
 		auto   it = g_state.find(a_actor->GetFormID());
@@ -196,7 +196,7 @@ namespace Band
 		auto root = a_actor->Get3D();
 		auto rootNode = root ? root->AsNode() : nullptr;
 		st.rootSame = rootNode && static_cast<const void*>(rootNode) == it->second.root;
-		st.morphChanged = BodyMorph::Available() && BodyMorph::Hash(a_actor) != it->second.morphHash;
+		st.morphChanged = a_checkMorph && BodyMorph::Available() && BodyMorph::Hash(a_actor) != it->second.morphHash;
 		st.total = static_cast<int>(it->second.shapes.size());
 		st.attached = st.rootSame ? CountAttached(it->second, rootNode) : 0;
 		return st;
@@ -232,7 +232,7 @@ namespace Band
 					if (b && b->indexBuffer) {
 						reinterpret_cast<ID3D11Buffer*>(b->indexBuffer)->GetDesc(&ibd);
 					}
-					logger::info("    区画{}: 三角 {} 頂点 {} ib={} ibByteWidth={} ibUsage={} rawIndex={} rawVertex={}", i, p.triangles, p.vertices,
+					logger::debug("    区画{}: 三角 {} 頂点 {} ib={} ibByteWidth={} ibUsage={} rawIndex={} rawVertex={}", i, p.triangles, p.vertices,
 						b ? static_cast<const void*>(b->indexBuffer) : nullptr, ibd.ByteWidth, static_cast<int>(ibd.Usage),
 						b ? static_cast<const void*>(b->rawIndexData) : nullptr, b ? static_cast<const void*>(b->rawVertexData) : nullptr);
 					if (b) {
@@ -240,7 +240,7 @@ namespace Band
 					}
 				}
 				if (ibs.size() != part->numPartitions) {
-					logger::info("  帯: [{}] 面のバッファが区画ごとに別ではないので切らない（構造を確認する）", geo->name.c_str());
+					logger::debug("  帯: [{}] 面のバッファが区画ごとに別ではないので切らない（構造を確認する）", geo->name.c_str());
 					continue;
 				}
 				bool ok = true;
@@ -277,7 +277,7 @@ namespace Band
 						}
 					}
 					const bool up = Verts::Replace(b, part, true, b->rawIndexData, static_cast<std::size_t>(p.triangles) * 6);
-					logger::info("  帯: [{}] 区画{} 三角 {} 個のうち {} 個を消した{}", geo->name.c_str(), i, p.triangles, removed, up ? "" : "（GPU に反映できない）");
+					logger::debug("  帯: [{}] 区画{} 三角 {} 個のうち {} 個を消した{}", geo->name.c_str(), i, p.triangles, removed, up ? "" : "（GPU に反映できない）");
 				}
 				if (ok) {
 					++cut;
@@ -300,9 +300,6 @@ namespace Band
 		}
 
 		std::set<std::string> g_failed;     // 読めなかった帯のファイル（同じ起動中に何度も試さない）
-		std::set<std::string> g_prepared;   // 起動時（kDataLoaded）に用意した（書き出した／前からあった）帯のファイル
-		std::set<std::string> g_early;      // プラグイン読み込み時（ゲームの初期化より前）に用意した帯のファイル
-		std::set<std::string> g_bodyPaths;  // 体 nif のパスの一覧（次の起動のプラグイン読み込み時に書き出すため、ファイルに保存する）
 		std::map<std::string, std::uint64_t> g_contentHash;  // 体 nif のパス（小文字） → 中身のハッシュ（同じ起動中は読み直さない）
 
 		std::string Lower(std::string a_s)
@@ -368,7 +365,7 @@ namespace Band
 			std::ofstream out(disk, std::ios::binary | std::ios::trunc);
 			out.write(a_bytes.data(), static_cast<std::streamsize>(a_bytes.size()));
 			if (!out) {
-				logger::info("  帯: 書き出しに失敗: {}", disk.string());
+				logger::debug("  帯: 書き出しに失敗: {}", disk.string());
 				return false;
 			}
 			return true;
@@ -388,7 +385,7 @@ namespace Band
 			}
 			std::vector<char> bytes;
 			if (!ReadStream(a_path, bytes)) {
-				logger::info("  帯: 元の nif を読めなかった: {}", a_path);
+				logger::debug("  帯: 元の nif を読めなかった: {}", a_path);
 				return false;
 			}
 			const auto h = Fnv(bytes.data(), bytes.size());
@@ -397,41 +394,22 @@ namespace Band
 			return WriteBand(a_rel, bytes, a_existed);
 		}
 
-		const char* kBodyList = "Data\\SKSE\\Plugins\\MiniSkirt_bodies.txt";
-
-		void SaveBodyList()
-		{
-			std::ofstream out(kBodyList, std::ios::trunc);
-			out << "; MiniSkirt が自動で作る一覧（帯に使う女性の体 nif のパス）。次の起動の最初に、ここにある体の帯ファイルを書き出す\n";
-			for (auto& p : g_bodyPaths) {
-				out << p << "\n";
-			}
-		}
-
-		std::string Origin(const std::string& a_rel)
-		{
-			return g_early.contains(a_rel)    ? "プラグイン読み込み時に用意した物" :
-			       g_prepared.contains(a_rel) ? "起動時（kDataLoaded）に用意した物" :
-                                                "いま用意した物";
-		}
-
 		RE::NiNode* LoadCut(const char* a_path, int a_zLo, int a_zHi)
 		{
-			// 別名のパスは読めなかった。体の nif の中身を、別名のファイルとして Data\Meshes に書き出し、それを読む
-			// （別のファイル名 ＝ モデルキャッシュの別の項目 ＝ ほかの NPC の体と共有しない）
+			// ファイル無しの方式が使えなかったときだけの予備。体の nif の中身を、別名のファイルとして Data\Meshes に書き出し、それを読む
+			// （別のファイル名 ＝ モデルキャッシュの別の項目 ＝ ほかの NPC の体と共有しない）。
+			// ゲームは起動の最初にあったファイルしか読めないようなので、いま書いたファイルは次の起動から使える。
+			// 1.3.3 から、起動のたびに全部の体の帯ファイルを先に書き出すのはやめた（ほとんどの環境でファイル無しの方式で足り、使わないファイルが増えるだけだった）
 			std::string rel;
 			bool        existed = false;
 			if (!EnsureFile(a_path, a_zLo, a_zHi, rel, existed)) {
 				return nullptr;
 			}
-			if (g_bodyPaths.insert(a_path).second) {
-				SaveBodyList();  // 起動時の一覧に無かった体（次の起動から最初に書き出す）
-			}
 			if (auto it = g_cuts.find(rel); it != g_cuts.end()) {
 				return it->second.root.get();
 			}
 			if (g_failed.contains(rel)) {
-				logger::info("  帯: [{}] はこの起動中に読めなかった（再起動後に読める見込み）", rel);
+				logger::debug("  帯: [{}] はこの起動中に読めなかった（再起動後に読める見込み）", rel);
 				return nullptr;
 			}
 			// 普通の読み込み（ほかの NPC が使っている共有の体）と、別名で読んだ体を比べて、別の物かを確かめる
@@ -440,27 +418,26 @@ namespace Band
 			const auto                        ecn = RE::BSModelDB::Demand(a_path, normal, args);
 			std::vector<RE::BSGeometry*>      normalShapes;
 			CollectSkinned(normal.get(), normalShapes);
-			logger::info("  帯: 普通の読み込み [{}] ErrorCode={} 読めた={} 皮付き shape {} 個", a_path, static_cast<int>(ecn), normal ? "はい" : "いいえ",
+			logger::debug("  帯: 普通の読み込み [{}] ErrorCode={} 読めた={} 皮付き shape {} 個", a_path, static_cast<int>(ecn), normal ? "はい" : "いいえ",
 				normalShapes.size());
 
-			logger::info("  帯: 別名のファイル {}: {}（{}）", existed ? "はある" : "をいま書き出した", rel, Origin(rel));
+			logger::debug("  帯: 別名のファイル {}: {}", existed ? "はある" : "をいま書き出した", rel);
 			// ゲームのファイルシステムから見えるか（見えなければ Demand も読めないはず）
 			const bool opens = StreamOpens(rel);
-			logger::info("  帯: [Meshes\\{}] をストリームで開けたか: {}", rel, opens ? "はい" : "いいえ");
+			logger::debug("  帯: [Meshes\\{}] をストリームで開けたか: {}", rel, opens ? "はい" : "いいえ");
 
 			RE::NiPointer<RE::NiNode> copy;
 			auto                      ecd = RE::BSModelDB::Demand(rel.c_str(), copy, args);
-			logger::info("  帯: Demand [{}] ErrorCode={} 読めた={}", rel, static_cast<int>(ecd), copy ? "はい" : "いいえ");
+			logger::debug("  帯: Demand [{}] ErrorCode={} 読めた={}", rel, static_cast<int>(ecd), copy ? "はい" : "いいえ");
 			if (ecd != RE::BSResource::ErrorCode::kNone || !copy) {
 				// 書き方の違いの備え（Meshes\ を付ける）
 				const std::string withMeshes = std::string("Meshes\\") + rel;
 				copy.reset();
 				ecd = RE::BSModelDB::Demand(withMeshes.c_str(), copy, args);
-				logger::info("  帯: Demand [{}] ErrorCode={} 読めた={}", withMeshes, static_cast<int>(ecd), copy ? "はい" : "いいえ");
+				logger::debug("  帯: Demand [{}] ErrorCode={} 読めた={}", withMeshes, static_cast<int>(ecd), copy ? "はい" : "いいえ");
 			}
 			if (ecd != RE::BSResource::ErrorCode::kNone || !copy) {
-				logger::info("  帯: 書き出したファイル [{}] を読めなかった（{}。{}）", rel, Origin(rel),
-					g_early.contains(rel) ? "ゲームの初期化より前からあったのに読めない" : "この起動中に作ったファイルなら、次の起動から読める見込み");
+				logger::debug("  帯: 書き出したファイル [{}] を読めなかった（この起動中に作ったファイルなら、次の起動から読める見込み）", rel);
 				g_failed.insert(rel);
 				return nullptr;
 			}
@@ -474,7 +451,7 @@ namespace Band
 					}
 				}
 			}
-			logger::info("  帯: [{}] で読めた。普通の読み込みとは{}", rel, distinct ? "別の物" : "同じ物（共有）");
+			logger::debug("  帯: [{}] で読めた。普通の読み込みとは{}", rel, distinct ? "別の物" : "同じ物（共有）");
 			if (distinct && CutShapes(copy.get(), static_cast<float>(a_zLo), static_cast<float>(a_zHi)) > 0) {
 				g_cuts[rel].root = copy;
 				return copy.get();
@@ -984,7 +961,7 @@ namespace Band
 					CollectSkinned(pairRoot.get(), pairShapes);
 				}
 				if (pairShapes.size() != shapes.size()) {
-					logger::info("  帯（ファイル無し）: 体重 {} の対の nif {} を使えない（読めない、または皮付きの shape の数が違う {} と {}）。体重を混ぜずに作る", a_weight,
+					logger::debug("  帯（ファイル無し）: 体重 {} の対の nif {} を使えない（読めない、または皮付きの shape の数が違う {} と {}）。体重を混ぜずに作る", a_weight,
 						pairPath, pairShapes.size(), shapes.size());
 					pairShapes.clear();
 				}
@@ -1079,7 +1056,7 @@ namespace Band
 							}
 						}
 					}
-					logger::info("  帯（ファイル無し）: [{}] 下着を寄せる基準の肌の点 {} 個（法線は三角形から。外向き {}・内向き {}{}）", geo->name.c_str(), cnt, out, in,
+					logger::debug("  帯（ファイル無し）: [{}] 下着を寄せる基準の肌の点 {} 個（法線は三角形から。外向き {}・内向き {}{}）", geo->name.c_str(), cnt, out, in,
 						in > out ? "、裏返した" : "");
 				}
 			}
@@ -1106,7 +1083,7 @@ namespace Band
 						hi = (std::max)(hi, z);
 					}
 					if (hi < a_zLo || lo > a_zHi) {
-						logger::info("  帯（ファイル無し）: [{}] 肌でない shape（z {:.1f}〜{:.1f}）は範囲の外なので付けない", geo->name.c_str(), lo, hi);
+						logger::debug("  帯（ファイル無し）: [{}] 肌でない shape（z {:.1f}〜{:.1f}）は範囲の外なので付けない", geo->name.c_str(), lo, hi);
 						f.origs.emplace_back(nullptr);
 						f.mine.emplace_back(nullptr);
 						f.skins.push_back(skin);
@@ -1120,7 +1097,7 @@ namespace Band
 						float       maxMove = 0.0f;
 						auto        tucked = MakeTuckedPartition(orig, FrameOffset(geo)[2], skinPts, 0.4f, why, moved, maxMove);
 						if (tucked) {
-							logger::info("  帯（ファイル無し）: [{}] 肌でない shape（z {:.1f}〜{:.1f}）は切らずに付ける。体から 0.4 より外の頂点 {} 個を体に寄せた（最大 {:.1f}）",
+							logger::debug("  帯（ファイル無し）: [{}] 肌でない shape（z {:.1f}〜{:.1f}）は切らずに付ける。体から 0.4 より外の頂点 {} 個を体に寄せた（最大 {:.1f}）",
 								geo->name.c_str(), lo, hi, moved, maxMove);
 							orig->IncRefCount();  // 元の物も手放さない（自前の物と配列を共有しているので）
 							f.origs.emplace_back(orig);
@@ -1130,7 +1107,7 @@ namespace Band
 							++kept;
 							continue;
 						}
-						logger::info("  帯（ファイル無し）: [{}] 肌でない shape（z {:.1f}〜{:.1f}）は切らずにそのまま付ける{}", geo->name.c_str(), lo, hi,
+						logger::debug("  帯（ファイル無し）: [{}] 肌でない shape（z {:.1f}〜{:.1f}）は切らずにそのまま付ける{}", geo->name.c_str(), lo, hi,
 							why.empty() ? std::string("（体から出ている所は無い）") : std::format("（体に寄せられない: {}）", why));
 						f.origs.emplace_back(nullptr);
 						f.mine.emplace_back(nullptr);
@@ -1150,7 +1127,7 @@ namespace Band
 				if (!mine) {
 					if (!isSkin) {
 						// 肌でない物は切れなければ付けない（体は付ける）
-						logger::info("  帯（ファイル無し）: [{}] 肌でない shape を切れないので付けない（{}）", geo->name.c_str(), why);
+						logger::debug("  帯（ファイル無し）: [{}] 肌でない shape を切れないので付けない（{}）", geo->name.c_str(), why);
 						f.origs.emplace_back(nullptr);
 						f.mine.emplace_back(nullptr);
 						f.skins.push_back(skin);
@@ -1159,15 +1136,15 @@ namespace Band
 					}
 					return fail(std::format("[{}] {}", geo->name.c_str(), why));
 				}
-				logger::info("  帯（ファイル無し）: [{}] {}区画 {} 個、三角 {} 個のうち {} 個を消した（うち範囲の中の腕・手首 {} 個）", geo->name.c_str(),
+				logger::debug("  帯（ファイル無し）: [{}] {}区画 {} 個、三角 {} 個のうち {} 個を消した（うち範囲の中の腕・手首 {} 個）", geo->name.c_str(),
 					isSkin ? "" : std::format("肌でない shape（z {:.1f}〜{:.1f}）を範囲で切った。", lo, hi), orig->numPartitions, total, removed, armCut);
 				if (isSkin && !pairShapes.empty()) {
 					const std::size_t idx = static_cast<std::size_t>(std::find(shapes.begin(), shapes.end(), geo) - shapes.begin());
 					float             maxMove = 0.0f;
 					if (const auto bwhy = BlendWeight(mine, geo, pairShapes[idx], isOne, w, maxMove); bwhy.empty()) {
-						logger::info("  帯（ファイル無し）: [{}] 体重 {} に合わせて _0 と _1 を混ぜた（最大 {:.2f} 動かした）", geo->name.c_str(), a_weight, maxMove);
+						logger::debug("  帯（ファイル無し）: [{}] 体重 {} に合わせて _0 と _1 を混ぜた（最大 {:.2f} 動かした）", geo->name.c_str(), a_weight, maxMove);
 					} else {
-						logger::info("  帯（ファイル無し）: [{}] 体重 {} に合わせられない（{}）。_{} の形のまま", geo->name.c_str(), a_weight, bwhy, isOne ? 1 : 0);
+						logger::debug("  帯（ファイル無し）: [{}] 体重 {} に合わせられない（{}）。_{} の形のまま", geo->name.c_str(), a_weight, bwhy, isOne ? 1 : 0);
 					}
 				}
 				if (!isSkin) {
@@ -1176,10 +1153,10 @@ namespace Band
 					int         moved = 0;
 					float       maxMove = 0.0f;
 					if (auto tucked = MakeTuckedPartition(mine, FrameOffset(geo)[2], skinPts, 0.4f, twhy, moved, maxMove)) {
-						logger::info("  帯（ファイル無し）: [{}] 体から 0.4 より外の頂点 {} 個を体に寄せた（最大 {:.1f}）", geo->name.c_str(), moved, maxMove);
+						logger::debug("  帯（ファイル無し）: [{}] 体から 0.4 より外の頂点 {} 個を体に寄せた（最大 {:.1f}）", geo->name.c_str(), moved, maxMove);
 						mine = tucked;
 					} else if (!twhy.empty()) {
-						logger::info("  帯（ファイル無し）: [{}] 体に寄せられない（{}）", geo->name.c_str(), twhy);
+						logger::debug("  帯（ファイル無し）: [{}] 体に寄せられない（{}）", geo->name.c_str(), twhy);
 					}
 				}
 				orig->IncRefCount();  // 元の物も手放さない（自前の物と配列を共有しているので）
@@ -1280,9 +1257,9 @@ namespace Band
 							cur->IncRefCount();  // 元の skinPartition と配列を共有するので手放さない
 						}
 						parts[i] = RE::NiPointer<RE::NiSkinPartition>(morphed);
-						logger::info("  帯（モーフ）: [{}] モーフ {} 種を反映（頂点 {} 個、最大 {:.2f} 動かした）", a_f.shapeNames[i], a_morphs.morphs.size(), moved, maxMove);
+						logger::debug("  帯（モーフ）: [{}] モーフ {} 種を反映（頂点 {} 個、最大 {:.2f} 動かした）", a_f.shapeNames[i], a_morphs.morphs.size(), moved, maxMove);
 					} else {
-						logger::info("  帯（モーフ）: [{}] モーフを反映できない（{}）", a_f.shapeNames[i], why);
+						logger::debug("  帯（モーフ）: [{}] モーフを反映できない（{}）", a_f.shapeNames[i], why);
 					}
 				}
 				it = g_morphedFileless.emplace(mkey, std::move(parts)).first;
@@ -1301,54 +1278,6 @@ namespace Band
 	namespace
 	{
 		int g_zHi = 78;  // 帯の上端（全 NPC 共通。ファイルを増やさないため）。下端はいつも 0（足首から）
-
-		// 服装（または段階リスト）に、体スロットの衣服（鎧でない）が入っているか
-		bool HasClothingForm(RE::TESForm* a_form, int a_depth)
-		{
-			if (!a_form || a_depth > 4) {
-				return false;
-			}
-			if (auto armo = a_form->As<RE::TESObjectARMO>()) {
-				return armo->HasPartOf(RE::BGSBipedObjectForm::BipedObjectSlot::kBody) &&
-				       armo->GetArmorType() == RE::BGSBipedObjectForm::ArmorType::kClothing;
-			}
-			if (auto lvl = a_form->As<RE::TESLevItem>()) {
-				for (auto& e : lvl->entries) {
-					if (HasClothingForm(e.form, a_depth + 1)) {
-						return true;
-					}
-				}
-			}
-			return false;
-		}
-
-		bool HasClothingOutfit(RE::BGSOutfit* a_outfit)
-		{
-			if (!a_outfit) {
-				return false;
-			}
-			for (auto f : a_outfit->outfitItems) {
-				if (HasClothingForm(f, 0)) {
-					return true;
-				}
-			}
-			return false;
-		}
-
-		void BodyModels(RE::TESObjectARMO* a_skin, RE::TESRace* a_race, std::set<std::string>& a_out)
-		{
-			if (!a_skin) {
-				return;
-			}
-			for (auto a : a_skin->armorAddons) {
-				if (a && a->IsValidRace(a_race) && a->HasPartOf(RE::BGSBipedObjectForm::BipedObjectSlot::kBody)) {
-					if (auto m = a->bipedModels[RE::SEXES::kFemale].GetModel(); m && *m) {
-						a_out.insert(m);
-					}
-				}
-			}
-		}
-
 
 		// 帯の揺れ骨を止める: NPC の骨格で子の骨（NiNode）を持たない末端の骨で、親の骨も同じ皮の骨の一覧にあるもの
 		// （お尻・胸・股などの揺れ用の骨。名前は見ない）を、親の骨で動かす。帯はスカートの下なので揺れは要らない。
@@ -1396,157 +1325,11 @@ namespace Band
 		bool g_freeze = false;
 	}
 
-	void EarlyPrepare(float a_top)
-	{
-		// ゲームの初期化より前（SKSEPluginLoad）。ゲームは起動の最初にあったファイルしか Demand で見つけられないようなので、
-		// ここで帯ファイルを書き出しておくと、この起動から読める。フォームはまだ読めないので、前回の起動で保存した体の一覧と、
-		// 標準の女性の体を使う。BSResource もまだ使えないので、ルーズファイルをディスクから直接読む（BSA の中だけの体は kDataLoaded に任せる）
-		const int zHi = static_cast<int>(std::lround(a_top));
-		g_bodyPaths.insert("Actors\\Character\\Character Assets\\FemaleBody_1.nif");
-		g_bodyPaths.insert("Actors\\Character\\Character Assets\\FemaleBody_0.nif");
-		int listed = 0;
-		{
-			std::ifstream in(kBodyList);
-			std::string   line;
-			while (std::getline(in, line)) {
-				while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) {
-					line.pop_back();
-				}
-				if (!line.empty() && line[0] != ';') {
-					g_bodyPaths.insert(line);
-					++listed;
-				}
-			}
-		}
-		// 入れた直後でも NPC 専用の体を拾う: Data\Meshes\Actors\Character 以下のルーズファイルから、ファイル名に femalebody を含む nif を探す。
-		// 名前で探すのは「先に用意しておく」ためだけ（実際に使う体は skin → ArmorAddon からたどる）。顔・動きのフォルダは見ない
-		int found = 0;
-		{
-			const auto                  t0 = std::chrono::steady_clock::now();
-			const std::filesystem::path base("Data\\Meshes");
-			std::error_code             ec;
-			std::filesystem::recursive_directory_iterator it(base / "Actors" / "Character", std::filesystem::directory_options::skip_permission_denied, ec);
-			const std::filesystem::recursive_directory_iterator end;
-			int seen = 0;
-			for (; !ec && it != end; it.increment(ec)) {
-				++seen;
-				const auto name = Lower(it->path().filename().string());
-				if (it->is_directory(ec)) {
-					if (it.depth() >= 4 || name == "facegendata" || name == "animations" || name == "behaviors" || name == "_1stperson" ||
-						name == "animationdata" || name == "animationsetdata") {
-						it.disable_recursion_pending();
-					}
-					continue;
-				}
-				if (name.size() < 4 || name.substr(name.size() - 4) != ".nif" || name.find("femalebody") == std::string::npos || name.rfind("1stperson", 0) == 0) {
-					continue;
-				}
-				const auto rel = it->path().lexically_relative(base).string();
-				if (g_bodyPaths.insert(rel).second) {
-					++found;
-				}
-			}
-			const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-			logger::info("プラグイン読み込み時: Actors\\Character 以下を探した（{} ms、{} 項目を見た）→ 女性の体らしい nif を新しく {} 個", ms, seen, found);
-		}
-		// 大文字小文字だけ違う同じパスをまとめる
-		std::map<std::string, std::string> unique;
-		for (auto& p : g_bodyPaths) {
-			unique.emplace(Lower(p), p);
-		}
-		int written = 0, existed = 0, missing = 0;
-		for (auto& [low, path] : unique) {
-			const std::filesystem::path disk = std::filesystem::path("Data\\Meshes") / path;
-			std::ifstream               in(disk, std::ios::binary);
-			if (!in) {
-				++missing;
-				logger::info("プラグイン読み込み時: {} はディスクに無い（BSA の中かもしれない。データ読み込み完了時に書き出す）", path);
-				continue;
-			}
-			std::vector<char> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-			if (bytes.empty()) {
-				++missing;
-				continue;
-			}
-			const auto h = Fnv(bytes.data(), bytes.size());
-			g_contentHash[low] = h;
-			const auto rel = BandRel(path, h, 0, zHi);
-			bool       ex = false;
-			if (WriteBand(rel, bytes, ex)) {
-				g_early.insert(rel);
-				ex ? ++existed : ++written;
-				logger::info("プラグイン読み込み時: {} → {}（{}）", path, rel, ex ? "前からあった" : "書き出した");
-			}
-		}
-		logger::info("プラグイン読み込み時: 体 {} 種（一覧から {} 行）→ 書き出した {} / 前からあった {} / ディスクに無い {}", unique.size(), listed, written, existed,
-			missing);
-	}
-
 	void Prepare(float a_top, bool a_freezeJiggle)
 	{
 		g_zHi = static_cast<int>(std::lround(a_top));
 		g_freeze = a_freezeJiggle;
 		logger::info("起動時: 帯の範囲 z=0〜{}、帯の揺れ骨を止める={}", g_zHi, g_freeze ? "はい（全 NPC 共通）" : "いいえ");
-
-		// 女性の体になりうる nif。この環境の物を前提にせず、毎回フォームからたどる
-		std::set<std::string> models;
-		auto                  dh = RE::TESDataHandler::GetSingleton();
-		if (dh) {
-			// 対象: 女性・子供でない人型（ActorTypeNPC）の種族で、既定の服装に体スロットの衣服がある NPC（＝このプラグインが縮めうる NPC）。
-			// その NPC の skin（無ければ種族の skin）の、種族に合う体の ArmorAddon の女性モデル。名前での決め打ちはしない
-			int npcs = 0;
-			for (auto npc : dh->GetFormArray<RE::TESNPC>()) {
-				if (!npc || npc->GetSex() != RE::SEX::kFemale) {
-					continue;
-				}
-				auto race = npc->race;
-				if (!race || race->data.flags.all(RE::RACE_DATA::Flag::kChild) || !race->HasKeywordString("ActorTypeNPC")) {
-					continue;
-				}
-				if (!HasClothingOutfit(npc->defaultOutfit) && !HasClothingOutfit(npc->sleepOutfit)) {
-					continue;
-				}
-				++npcs;
-				BodyModels(npc->skin ? npc->skin : race->skin, race, models);
-			}
-			logger::info("起動時: 対象になりうる女性 NPC {} 人", npcs);
-		}
-		int written = 0, existed = 0, failed = 0, early = 0;
-		for (auto& m : models) {
-			std::string rel;
-			bool        ex = false;
-			if (EnsureFile(m, 0, g_zHi, rel, ex)) {
-				const bool e = g_early.contains(rel);
-				if (!e) {
-					g_prepared.insert(rel);
-				}
-				early += e ? 1 : 0;
-				ex ? ++existed : ++written;
-				logger::info("起動時: 体の nif {} → 帯のファイル {}（{}）", m, rel,
-					e ? "プラグイン読み込み時に用意した物。この起動で読める見込み" :
-					ex ? "前からある" : "いま書き出した。この起動では読めないかもしれない");
-			} else {
-				++failed;
-			}
-			g_bodyPaths.insert(m);
-		}
-		logger::info("起動時: 体の nif {} 種 → プラグイン読み込み時に用意済み {} / ほかに前からあった {} / いま書き出した {} / 失敗 {}", models.size(), early,
-			existed - early, written, failed);
-		SaveBodyList();  // 次の起動のプラグイン読み込み時に、ここにある体の帯ファイルを書き出す
-
-		// 帯のファイルがゲームのファイルシステムから見えるか（いま書き出した物も含む）
-		const std::filesystem::path dir("Data\\Meshes\\MiniSkirt");
-		std::error_code             ec;
-		int                         n = 0, visible = 0;
-		for (auto& e : std::filesystem::directory_iterator(dir, ec)) {
-			const auto name = e.path().filename().string();
-			if (name.rfind("band_", 0) != 0 || e.path().extension() != ".nif") {
-				continue;
-			}
-			++n;
-			visible += StreamOpens("MiniSkirt\\" + name) ? 1 : 0;
-		}
-		logger::info("起動時: 帯のファイル {} 個のうち、ストリームで開けた {} 個（使うのは z=0〜{} の物だけ）", n, visible, g_zHi);
 	}
 
 	void SetTop(float a_top)
@@ -1618,10 +1401,10 @@ namespace Band
 			const int  alive = sameRoot ? CountAttached(it->second, rootNode) : 0;
 			if (sameRoot && alive == static_cast<int>(it->second.shapes.size()) && it->second.zHi == zHi && it->second.src == uw && it->second.weight == weight &&
 			    it->second.morphHash == morphs.hash) {
-				logger::info("  帯: 前に付けた帯が付いたまま");
+				logger::debug("  帯: 前に付けた帯が付いたまま");
 				return true;
 			}
-			logger::info("  帯: 前に付けた帯を付け直す（根が同じ={}、付いている {}/{}、上端 {}→{}、下着 [{}]→[{}]、モーフ一致={}）", sameRoot ? "はい" : "いいえ", alive,
+			logger::debug("  帯: 前に付けた帯を付け直す（根が同じ={}、付いている {}/{}、上端 {}→{}、下着 [{}]→[{}]、モーフ一致={}）", sameRoot ? "はい" : "いいえ", alive,
 				it->second.shapes.size(), it->second.zHi, zHi, it->second.src, uw, it->second.morphHash == morphs.hash ? "はい" : "いいえ");
 			if (sameRoot) {
 				for (auto& s : it->second.shapes) {
@@ -1632,11 +1415,11 @@ namespace Band
 			}
 			g_state.erase(it);
 		}
-		logger::info("  帯: 範囲 z={}〜{}", zLo, zHi);
+		logger::debug("  帯: 範囲 z={}〜{}", zLo, zHi);
 		auto race = a_actor->GetRace();
 		auto skinArmor = a_actor->GetSkin();
 		if (!rootNode || !race || !skinArmor) {
-			logger::info("  帯: 3D / 種族 / skin が無い");
+			logger::debug("  帯: 3D / 種族 / skin が無い");
 			return false;
 		}
 		// skin には体・手・足など複数の ArmorAddon がある。種族に合い、体スロット（32）を持つものを選ぶ
@@ -1648,15 +1431,15 @@ namespace Band
 			}
 		}
 		if (!arma) {
-			logger::info("  帯: skin ({:08X}) に種族に合う体の ArmorAddon が無い", skinArmor->GetFormID());
+			logger::debug("  帯: skin ({:08X}) に種族に合う体の ArmorAddon が無い", skinArmor->GetFormID());
 			return false;
 		}
 		const char* bodyPath = arma->bipedModels[RE::SEXES::kFemale].GetModel();
 		if (!bodyPath || !*bodyPath) {
-			logger::info("  帯: ArmorAddon ({:08X}) の女性モデルが無い", arma->GetFormID());
+			logger::debug("  帯: ArmorAddon ({:08X}) の女性モデルが無い", arma->GetFormID());
 			return false;
 		}
-		logger::info("  帯: 体の nif = {}（ArmorAddon {:08X}）", bodyPath, arma->GetFormID());
+		logger::debug("  帯: 体の nif = {}（ArmorAddon {:08X}）", bodyPath, arma->GetFormID());
 
 		std::vector<RE::BSGeometry*> take;  // 付ける皮付きの shape（体と下着）
 
@@ -1671,9 +1454,9 @@ namespace Band
 				uwUsed = true;
 				needBody = !hasSkin;
 				take.insert(take.end(), uwTake.begin(), uwTake.end());
-				logger::info("  帯: 下着の nif {} を使う（shape {} 個。{}）", uw, uwTake.size(), hasSkin ? "体を含むので、裸の体は足さない" : "体を含まないので、裸の体と重ねる");
+				logger::debug("  帯: 下着の nif {} を使う（shape {} 個。{}）", uw, uwTake.size(), hasSkin ? "体を含むので、裸の体は足さない" : "体を含まないので、裸の体と重ねる");
 			} else {
-				logger::info("  帯: 下着の nif {} を用意できないので、裸の帯だけにする（{}）", uw, why);
+				logger::debug("  帯: 下着の nif {} を用意できないので、裸の帯だけにする（{}）", uw, why);
 			}
 		}
 
@@ -1683,25 +1466,25 @@ namespace Band
 			bool        hasSkin = false;
 			std::vector<RE::BSGeometry*> bodyTake;
 			if (FilelessClone(bodyPath, zLo, zHi, weight, &morphs, bodyTake, hasSkin, why)) {
-				logger::info("  帯: 体はファイル無しで作れた（体重 {}）", weight);
+				logger::debug("  帯: 体はファイル無しで作れた（体重 {}）", weight);
 			} else {
-				logger::info("  帯: 体はファイルの方式に戻した（{}）", why);
+				logger::debug("  帯: 体はファイルの方式に戻した（{}）", why);
 				bodyTake.clear();
 				auto cutRoot = LoadCut(bodyPath, zLo, zHi);
 				auto clone = cutRoot ? static_cast<RE::NiNode*>(cutRoot->Clone()) : nullptr;
 				if (!clone) {
-					logger::info("  帯: 切り詰めた体を用意できなかった");
+					logger::debug("  帯: 切り詰めた体を用意できなかった");
 				} else {
 					CollectSkinned(clone, bodyTake);
 				}
 			}
 			if (bodyTake.empty() && !uwUsed) {
-				logger::info("  帯: 体を足せない");
+				logger::debug("  帯: 体を足せない");
 				return false;
 			}
 			take.insert(take.end(), bodyTake.begin(), bodyTake.end());
 		}
-		logger::info("  帯: 皮付きの shape {} 個", take.size());
+		logger::debug("  帯: 皮付きの shape {} 個", take.size());
 
 		int bound = 0;
 		for (auto geo : take) {
@@ -1728,10 +1511,10 @@ namespace Band
 			skin->rootParent = rootNode;
 			const int frozen = (g_freeze && miss == 0) ? FreezeLeafBones(skin) : 0;
 			++bound;
-			logger::info("  帯: [{}] 骨 {} 本（見つからない {}、揺れ骨を親で動かす {}）", geo->name.c_str(), n, miss, frozen);
+			logger::debug("  帯: [{}] 骨 {} 本（見つからない {}、揺れ骨を親で動かす {}）", geo->name.c_str(), n, miss, frozen);
 			const auto fo = FrameOffset(geo);
 			const auto& lt = geo->local.translate;
-			logger::info("  帯: [{}] 座標のずれ ({:.2f}, {:.2f}, {:.2f})（shape 自身の移動 ({:.2f}, {:.2f}, {:.2f})）", geo->name.c_str(), fo[0], fo[1], fo[2], lt.x, lt.y,
+			logger::debug("  帯: [{}] 座標のずれ ({:.2f}, {:.2f}, {:.2f})（shape 自身の移動 ({:.2f}, {:.2f}, {:.2f})）", geo->name.c_str(), fo[0], fo[1], fo[2], lt.x, lt.y,
 				lt.z);
 		}
 		if (!bound) {
@@ -1757,7 +1540,7 @@ namespace Band
 			RE::NiUpdateData ud;
 			geo->Update(ud);
 			const auto& wb = geo->worldBound;
-			logger::info("  帯: [{}] 位置と範囲を更新した（中心 ({:.0f}, {:.0f}, {:.0f})、半径 {:.0f}）", geo->name.c_str(), wb.center.x, wb.center.y, wb.center.z,
+			logger::debug("  帯: [{}] 位置と範囲を更新した（中心 ({:.0f}, {:.0f}, {:.0f})、半径 {:.0f}）", geo->name.c_str(), wb.center.x, wb.center.y, wb.center.z,
 				wb.radius);
 			st.shapes.push_back(k);
 			++attached;
@@ -1782,13 +1565,13 @@ namespace Band
 					auto prop = geo ? netimmerse_cast<RE::BSLightingShaderProperty*>(geo->GetGeometryRuntimeData().shaderProperty.get()) : nullptr;
 					if (prop && geo->parent == root.get() && prop->lightingLightData.lights.empty()) {
 						ssn->AttachObject(geo);
-						logger::info("  帯: [{}] 照明に登録した（ライト {} 個）", geo->name.c_str(), prop->lightingLightData.lights.size());
+						logger::debug("  帯: [{}] 照明に登録した（ライト {} 個）", geo->name.c_str(), prop->lightingLightData.lights.size());
 					}
 				}
 			});
 		}
 		g_state[id] = std::move(st);
-		logger::info("  帯: shape を {} 個付けた（下着 {}）", attached, uwUsed ? uw : std::string("なし"));
+		logger::debug("  帯: shape を {} 個付けた（下着 {}）", attached, uwUsed ? uw : std::string("なし"));
 		return true;
 	}
 
@@ -1868,7 +1651,7 @@ namespace Band
 					++nOver;
 				}
 				if (!nOver) {
-					logger::info("  服の脚: [{}] 帯の範囲（z<{}）の頂点なし → 残す", geo->name.c_str(), zHi - 1.0f);
+					logger::debug("  服の脚: [{}] 帯の範囲（z<{}）の頂点なし → 残す", geo->name.c_str(), zHi - 1.0f);
 					continue;
 				}
 				// 三角形の 3 頂点とも重なる物だけを消す。そういう三角形にしか使われていない頂点を、区画ごとに 1 点に集める
@@ -1895,7 +1678,7 @@ namespace Band
 					}
 				}
 				if (!ok) {
-					logger::info("  服の脚: [{}] 区画の面が読めないので消さない", geo->name.c_str());
+					logger::debug("  服の脚: [{}] 区画の面が読めないので消さない", geo->name.c_str());
 					continue;
 				}
 				// 集める頂点が 1 つだけの三角形は、残る 2 頂点と集めた点の間に伸びる（とげ）。そういう三角形が無くなるまで、その頂点を残す側に戻す。
@@ -1950,12 +1733,12 @@ namespace Band
 				}
 				ent.hidden = true;
 				const bool up = Verts::Upload(buf, n, part);
-				logger::info("  服の脚: [{}] 帯の範囲の頂点 {} 個（腕・手首 {} 個は残す）→ 1 点に集めた {} 個、縁なので残した {} 個{}",
+				logger::debug("  服の脚: [{}] 帯の範囲の頂点 {} 個（腕・手首 {} 個は残す）→ 1 点に集めた {} 個、縁なので残した {} 個{}",
 					geo->name.c_str(), nLow + nArm, nArm, collapsed, edge, up ? "" : "（GPU に反映できない）");
 			}
 		}
 		if (!skinShapes) {
-			logger::info("  服の脚: 服に肌の shape（肌の色の付く材質）が無いので何もしない");
+			logger::debug("  服の脚: 服に肌の shape（肌の色の付く材質）が無いので何もしない");
 		}
 	}
 
@@ -1985,7 +1768,7 @@ namespace Band
 				(std::abs(body.red - t.red) < 0.02f && std::abs(body.green - t.green) < 0.02f && std::abs(body.blue - t.blue) < 0.02f)) {
 				return;
 			}
-			logger::info("  帯の肌: [{}] 写した色 ({:.3f}, {:.3f}, {:.3f}) はまだ肌の色が付いていない灰色なので、NPC の体の色 ({:.3f}, {:.3f}, {:.3f}) にした",
+			logger::debug("  帯の肌: [{}] 写した色 ({:.3f}, {:.3f}, {:.3f}) はまだ肌の色が付いていない灰色なので、NPC の体の色 ({:.3f}, {:.3f}, {:.3f}) にした",
 				a_geo ? a_geo->name.c_str() : "?", t.red, t.green, t.blue, body.red, body.green, body.blue);
 			t = body;
 		}
@@ -2072,23 +1855,23 @@ namespace Band
 			auto prop = geo ? netimmerse_cast<RE::BSLightingShaderProperty*>(geo->GetGeometryRuntimeData().shaderProperty.get()) : nullptr;
 			if (prop && !prop->flags.all(RE::BSShaderProperty::EShaderPropertyFlag::kCharacterLighting)) {
 				prop->SetFlags(RE::BSShaderProperty::EShaderPropertyFlag8::kCharacterLighting, true);
-				logger::info("  帯: [{}] 人物用の照明（kCharacterLighting）を付けた", geo->name.c_str());
+				logger::debug("  帯: [{}] 人物用の照明（kCharacterLighting）を付けた", geo->name.c_str());
 			}
 		}
 		for (auto& s : it->second.shapes) {
 			auto geo = s ? s->AsGeometry() : nullptr;
 			auto prop = geo ? netimmerse_cast<RE::BSLightingShaderProperty*>(geo->GetGeometryRuntimeData().shaderProperty.get()) : nullptr;
 			if (!prop || !prop->material || prop->material->GetFeature() != RE::BSShaderMaterial::Feature::kFaceGenRGBTint) {
-				logger::info("  帯の肌: [{}] 肌のティントの材質でないので変えない", geo ? geo->name.c_str() : "?");
+				logger::debug("  帯の肌: [{}] 肌のティントの材質でないので変えない", geo ? geo->name.c_str() : "?");
 				continue;
 			}
 			bool       matShared = false;
 			const bool propShared = SharedWithOthers(id, prop, prop->material, matShared);
-			logger::info("  帯の肌: [{}] 変える前 property はほかの NPC の帯と{}、材質は{}（色 {}、テクスチャ {}）", geo->name.c_str(), propShared ? "共有" : "別",
+			logger::debug("  帯の肌: [{}] 変える前 property はほかの NPC の帯と{}、材質は{}（色 {}、テクスチャ {}）", geo->name.c_str(), propShared ? "共有" : "別",
 				matShared ? "共有" : "別", TintText(prop->material), TexPath(prop->material));
 			if (propShared) {
 				// SetMaterial は property ごとなので、property が共有だと全員変わる。変えずに残す
-				logger::info("  帯の肌: [{}] property がほかの NPC と共有なので変えない（全員の色が変わるため）", geo->name.c_str());
+				logger::debug("  帯の肌: [{}] property がほかの NPC と共有なので変えない（全員の色が変わるため）", geo->name.c_str());
 				continue;
 			}
 			if (lower(TexPath(prop->material)) != mainTex) {
@@ -2096,7 +1879,7 @@ namespace Band
 				auto own = prop->material;
 				prop->SetMaterial(own, true);
 				if (prop->material == own && matShared) {
-					logger::info("  帯の肌: [{}] 体の本体と別のテクスチャ。材質を写しにできなかった（共有のまま）ので変えない", geo->name.c_str());
+					logger::debug("  帯の肌: [{}] 体の本体と別のテクスチャ。材質を写しにできなかった（共有のまま）ので変えない", geo->name.c_str());
 					continue;
 				}
 				auto mat = static_cast<RE::BSLightingShaderMaterialFacegenTint*>(prop->material);
@@ -2108,7 +1891,7 @@ namespace Band
 					mat->tintColor = RE::NiColor(c.red / 255.0f, c.green / 255.0f, c.blue / 255.0f);
 				}
 				FixUntinted(geo, mat, base);
-				logger::info("  帯の肌: [{}] 体の本体（{}）と別のテクスチャなので、テクスチャは変えず色だけ{}から写した（色 {}、テクスチャ {}）", geo->name.c_str(), mainTex,
+				logger::debug("  帯の肌: [{}] 体の本体（{}）と別のテクスチャなので、テクスチャは変えず色だけ{}から写した（色 {}、テクスチャ {}）", geo->name.c_str(), mainTex,
 					srcMat ? "服の肌" : "NPC の体の色", TintText(mat), TexPath(mat));
 				continue;
 			}
@@ -2119,7 +1902,7 @@ namespace Band
 				if (prop->material != srcMat) {
 					FixUntinted(geo, static_cast<RE::BSLightingShaderMaterialFacegenTint*>(prop->material), base);
 				}
-				logger::info("  帯の肌: [{}] 服の肌の shape [{}] から写した（色 {}、テクスチャ {}）。材質は{}", geo->name.c_str(), src->name.c_str(),
+				logger::debug("  帯の肌: [{}] 服の肌の shape [{}] から写した（色 {}、テクスチャ {}）。材質は{}", geo->name.c_str(), src->name.c_str(),
 					TintText(prop->material), TexPath(prop->material), prop->material == srcMat ? "服と同じ物（写しにならなかった）" : "この NPC 専用");
 				continue;
 			}
@@ -2127,7 +1910,7 @@ namespace Band
 			auto own = prop->material;
 			prop->SetMaterial(own, true);
 			if (prop->material == own && matShared) {
-				logger::info("  帯の肌: [{}] 材質を写しにできなかった（共有のまま）ので変えない", geo->name.c_str());
+				logger::debug("  帯の肌: [{}] 材質を写しにできなかった（共有のまま）ので変えない", geo->name.c_str());
 				continue;
 			}
 			auto mat = static_cast<RE::BSLightingShaderMaterialFacegenTint*>(prop->material);
@@ -2139,7 +1922,7 @@ namespace Band
 			if (ts) {
 				mat->OnLoadTextureSet(0, ts);
 			}
-			logger::info("  帯の肌: [{}] 服に肌の shape が無いので、NPC の体の色 (bodyTintColor) {} を付けた。肌のテクスチャ: {}", geo->name.c_str(), TintText(mat),
+			logger::debug("  帯の肌: [{}] 服に肌の shape が無いので、NPC の体の色 (bodyTintColor) {} を付けた。肌のテクスチャ: {}", geo->name.c_str(), TintText(mat),
 				ts ? std::format("ArmorAddon の skinTextures ({:08X}) {}", ts->GetFormID(), TexPath(mat)) : std::string("ArmorAddon に指定なし（体 nif のまま）"));
 		}
 	}
@@ -2418,7 +2201,7 @@ namespace Band
 			}
 			total += a[v] >= 0.5f ? 1 : 0;
 		}
-		logger::info("    袖: [{}] 袖として外す頂点 {} 個（腰より下のまとまり {} 個のうち袖 {} 個）", a_geo->name.c_str(), total, comps.size(), sleeveComps);
+		logger::debug("    袖: [{}] 袖として外す頂点 {} 個（腰より下のまとまり {} 個のうち袖 {} 個）", a_geo->name.c_str(), total, comps.size(), sleeveComps);
 		return a;
 	}
 
@@ -2515,7 +2298,7 @@ namespace Band
 				}
 			}
 		}
-		logger::info("    下向きの水平な面: [{}] nz<{} の三角形 {} 個を面積 0 にした（スカートの中の天井になる黒い面）", a_geo->name.c_str(), a_nz, targets.size());
+		logger::debug("    下向きの水平な面: [{}] nz<{} の三角形 {} 個を面積 0 にした（スカートの中の天井になる黒い面）", a_geo->name.c_str(), a_nz, targets.size());
 		return static_cast<int>(targets.size());
 	}
 
@@ -2648,7 +2431,7 @@ namespace Band
 				hemNew = (std::min)(hemNew, pos(v)[2] + oz);
 			}
 		}
-		logger::info("    布を切る: [{}] 方式 {}、z<{:.1f} の頂点のうち、NaN にして消した {} 個、縁として残した {} 個（線へ滑らせた {} 個）。裾 z={:.1f}", a_geo->name.c_str(), a_style, a_hem, collapsed, nEdge, nSlid, hemNew);
+		logger::debug("    布を切る: [{}] 方式 {}、z<{:.1f} の頂点のうち、NaN にして消した {} 個、縁として残した {} 個（線へ滑らせた {} 個）。裾 z={:.1f}", a_geo->name.c_str(), a_style, a_hem, collapsed, nEdge, nSlid, hemNew);
 		return hemNew;
 	}
 
@@ -2741,7 +2524,7 @@ namespace Band
 					continue;
 				}
 				if (e->shaped) {
-					logger::info("  A ライン: もう作ってある");
+					logger::debug("  A ライン: もう作ってある");
 					return;
 				}
 				items.push_back({ buf, part, skin, part->vertexCount, FrameOffset(geo) });
@@ -2804,7 +2587,7 @@ namespace Band
 		}
 		const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
 		auto us = [](auto a, auto b) { return std::chrono::duration_cast<std::chrono::microseconds>(b - a).count(); };
-		logger::info("  A ライン: 頂点の写し {} 個、動かした頂点 {}、袖とみなして動かさない頂点 {}（帯の体の頂点 {}、腕・手 {}）。{}（{} ms。帯の読み取り {} µs、スカートの読み取り {} µs、"
+		logger::debug("  A ライン: 頂点の写し {} 個、動かした頂点 {}、袖とみなして動かさない頂点 {}（帯の体の頂点 {}、腕・手 {}）。{}（{} ms。帯の読み取り {} µs、スカートの読み取り {} µs、"
 					 "うち袖の見分け {} µs、形 {} µs、書き込み {} µs）",
 			items.size(), moved, sleeves, band.size(), arm.size(), log, ms, us(t0, tBand), us(tBand, tRead) - usSleeve, usSleeve, us(tRead, tShape),
 			us(tShape, std::chrono::steady_clock::now()));
@@ -2917,7 +2700,7 @@ namespace Band
 			}
 		}
 		if (raws.empty()) {
-			logger::info("  スカート: 帯の頂点が読めないので広げない");
+			logger::debug("  スカート: 帯の頂点が読めないので広げない");
 			return;
 		}
 		// お尻の揺れ骨: 裾〜上端+8 の後ろ側（y が平均より小さい）の帯の頂点で、末端の骨への重みの合計が大きい物（名前は見ない）
@@ -3135,7 +2918,7 @@ namespace Band
 					}
 					push.swap(next);
 				}
-				logger::info("    押し出しの内訳: 頂点 {}、範囲内 {}、切り捨て {}、袖 {}、測った {}（体に食い込み {}、最小のすき間 {:.1f}）、帯の頂点 {}、上端 {:.1f}、目標 {:.1f}", n, dgRange, dgDead,
+				logger::debug("    押し出しの内訳: 頂点 {}、範囲内 {}、切り捨て {}、袖 {}、測った {}（体に食い込み {}、最小のすき間 {:.1f}）、帯の頂点 {}、上端 {:.1f}、目標 {:.1f}", n, dgRange, dgDead,
 					dgSleeve, dgEval, dgInside, dgEval ? dgMinGap : 0.0f, band.size(), top, gapW);
 				int   pushed = 0;
 				float maxPush = 0.0f;
@@ -3297,11 +3080,11 @@ namespace Band
 					}
 				}
 				if (!useB) {
-					logger::info("    体の重みを写した頂点 {} 個（{}）", copied, a_bodyWeights ? "体に近いほど強く" : "body_weights=0 なので写さない");
+					logger::debug("    体の重みを写した頂点 {} 個（{}）", copied, a_bodyWeights ? "体に近いほど強く" : "body_weights=0 なので写さない");
 				}
 				ent.fitted = true;
 				Verts::Upload(buf, n, part);
-				logger::info("  スカート: [{}] 帯から {:.1f} 以上離す（z {:.1f} から上端+3 へ弱める）: 押し出した頂点 {} 個（最大 {:.1f}）、お尻の揺れ骨 {} → {}（重みを混ぜた頂点 {} 個）",
+				logger::debug("  スカート: [{}] 帯から {:.1f} 以上離す（z {:.1f} から上端+3 へ弱める）: 押し出した頂点 {} 個（最大 {:.1f}）、お尻の揺れ骨 {} → {}（重みを混ぜた頂点 {} 個）",
 					geo->name.c_str(), gapW, t0, pushed, maxPush, buttNames.empty() ? "見つからない" : buttNames,
 					useB ? std::format("スカートにある {}", found) : std::string("スカートの骨の一覧に無い"), blended);
 			}
@@ -3344,7 +3127,7 @@ namespace Band
 			std::string why;
 			auto        copy = MakeMovedPartition(part, std::vector<std::array<float, 3>>(part->vertexCount), std::vector<char>(part->vertexCount, 0), why, full);
 			if (!copy) {
-				logger::info("  個別分離: {} [{}] 分離できない（{}）", a_who, geo->name.c_str(), why);
+				logger::debug("  個別分離: {} [{}] 分離できない（{}）", a_who, geo->name.c_str(), why);
 				continue;
 			}
 			part->IncRefCount();  // 配列を共有しているため元を手放さない
@@ -3353,7 +3136,7 @@ namespace Band
 			++separated;
 		}
 		if (separated > 0) {
-			logger::info("  個別分離: {} の服 shape {} 個を独立バッファへ分離した", a_who, separated);
+			logger::debug("  個別分離: {} の服 shape {} 個を独立バッファへ分離した", a_who, separated);
 		}
 		return separated;
 	}

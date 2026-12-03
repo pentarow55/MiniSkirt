@@ -183,7 +183,7 @@ namespace BodyMorph
 			const std::string fullPath = "meshes\\" + key;
 			Reader            in(fullPath);
 			if (!in.good()) {
-				logger::info("  BodyMorph: .tri を開けない: {}", fullPath);
+				logger::debug("  BodyMorph: .tri を開けない: {}", fullPath);
 				std::lock_guard l(g_triMutex);
 				g_triCache.emplace(key, nullptr);
 				return nullptr;
@@ -200,7 +200,7 @@ namespace BodyMorph
 			constexpr std::uint32_t kMagicTri = 0x54524900u;
 			constexpr std::uint32_t kMagicTrip = 0x54524950u;
 			if (magic != kMagicTri && magic != kMagicTrip) {
-				logger::info("  BodyMorph: 未対応の .tri 形式 ({:08X}): {}", magic, fullPath);
+				logger::debug("  BodyMorph: 未対応の .tri 形式 ({:08X}): {}", magic, fullPath);
 				std::lock_guard l(g_triMutex);
 				g_triCache.emplace(key, nullptr);
 				return nullptr;
@@ -342,7 +342,7 @@ namespace BodyMorph
 				logger::warn("  BodyMorph: .tri の読み込みに失敗: {}", fullPath);
 				tri.reset();
 			} else {
-				logger::info("  BodyMorph: .tri を読み込みました: {}（shape {} 個、モーフ {} 個）", fullPath, tri->shapes.size(), totalMorphs);
+				logger::debug("  BodyMorph: .tri を読み込みました: {}（shape {} 個、モーフ {} 個）", fullPath, tri->shapes.size(), totalMorphs);
 			}
 
 			std::lock_guard l(g_triMutex);

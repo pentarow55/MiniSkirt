@@ -35,6 +35,7 @@ namespace Verts
 	{
 		std::vector<std::uint8_t> orig;     // 書き換える前の頂点（そのまま）
 		std::uint64_t             sealed{ 0 };  // 最後に自分が書いた中身のハッシュ
+		std::uint64_t             quick{ 0 };   // 同じ中身の、間引いた所だけのハッシュ（定期確認用。QuickHash）
 		bool                      shortened{ false };  // スカートを縮めた・広げた
 		bool                      fitted{ false };     // 帯の体から離した
 		bool                      shaped{ false };     // A ラインにした
@@ -66,6 +67,26 @@ namespace Verts
 		return h;
 	}
 
+	// 間引いたハッシュ: 頂点の写しを 256 か所 × 16 バイトだけ見る（4 KiB 以下なら全部）。2 秒ごとの定期確認で全体を読まないため
+	inline std::uint64_t QuickHash(const std::uint8_t* a_p, std::size_t a_n)
+	{
+		constexpr std::size_t kSamples = 256, kChunk = 16;
+		if (a_n <= kSamples * kChunk) {
+			return Hash(a_p, a_n);
+		}
+		std::uint64_t     h = 0xcbf29ce484222325ull ^ a_n;
+		const std::size_t step = (a_n - kChunk) / (kSamples - 1);
+		for (std::size_t k = 0; k < kSamples; ++k) {
+			const auto* q = a_p + k * step;
+			for (std::size_t i = 0; i < kChunk; i += 4) {
+				std::uint32_t w;
+				std::memcpy(&w, q + i, 4);
+				h = (h ^ w) * 0x100000001b3ull;
+			}
+		}
+		return h;
+	}
+
 	inline std::size_t Bytes(RE::BSGraphics::TriShape* a_b, std::uint32_t a_count)
 	{
 		return static_cast<std::size_t>(a_count) * a_b->vertexDesc.GetSize();
@@ -89,6 +110,24 @@ namespace Verts
 		return &it->second;
 	}
 
+	// Owned の軽い版（定期確認用）: 間引いた所だけで比べる。違えば古い記録として捨てる
+	inline Entry* OwnedQuick(RE::BSGraphics::TriShape* a_b, std::uint32_t a_count)
+	{
+		if (!a_b || !a_b->rawVertexData) {
+			return nullptr;
+		}
+		auto it = g_map.find(a_b);
+		if (it == g_map.end()) {
+			return nullptr;
+		}
+		const auto n = Bytes(a_b, a_count);
+		if (it->second.orig.size() != n || QuickHash(a_b->rawVertexData, n) != it->second.quick) {
+			g_map.erase(it);
+			return nullptr;
+		}
+		return &it->second;
+	}
+
 	// 書き換える前に呼ぶ。自分の記録が無ければ、いまの中身を元として覚える
 	inline Entry& Remember(RE::BSGraphics::TriShape* a_b, std::uint32_t a_count)
 	{
@@ -100,6 +139,7 @@ namespace Verts
 		e = Entry{};
 		e.orig.assign(a_b->rawVertexData, a_b->rawVertexData + n);
 		e.sealed = Hash(a_b->rawVertexData, n);
+		e.quick = QuickHash(a_b->rawVertexData, n);
 		return e;
 	}
 
@@ -108,7 +148,9 @@ namespace Verts
 	{
 		auto it = g_map.find(a_b);
 		if (it != g_map.end()) {
-			it->second.sealed = Hash(a_b->rawVertexData, Bytes(a_b, a_count));
+			const auto n = Bytes(a_b, a_count);
+			it->second.sealed = Hash(a_b->rawVertexData, n);
+			it->second.quick = QuickHash(a_b->rawVertexData, n);
 		}
 	}
 
@@ -397,11 +439,11 @@ namespace Verts
 		if (!src) {
 			if (!HasNaN(a_b, n)) {
 				g_pristine[key].assign(a_b->rawVertexData, a_b->rawVertexData + bytes);
-				logger::info("    元を覚えた: NPC {:08X}、頂点 {}、面ありの鍵 {:016X}", a_actor, n, key.second);
+				logger::debug("    元を覚えた: NPC {:08X}、頂点 {}、面ありの鍵 {:016X}", a_actor, n, key.second);
 				g_pristine.try_emplace(std::make_pair(0u, key.second)).first->second.assign(a_b->rawVertexData, a_b->rawVertexData + bytes);
 				g_pristineByVerts.try_emplace(vkey).first->second.assign(a_b->rawVertexData, a_b->rawVertexData + bytes);
 			} else {
-				logger::info("    元が無い: 切られた頂点（NaN）を渡されたが、覚えた元が見つからない（頂点 {}、NPC {:08X}、面ありの鍵 {:016X}）", n, a_actor, key.second);
+				logger::debug("    元が無い: 切られた頂点（NaN）を渡されたが、覚えた元が見つからない（頂点 {}、NPC {:08X}、面ありの鍵 {:016X}）", n, a_actor, key.second);
 			}
 			return 0;
 		}
@@ -454,12 +496,12 @@ namespace Verts
 		if (restored) {
 			Upload(a_b, n, part);
 			if (!own) {
-				logger::info("    切り済みの頂点を {} で戻した（NPC {:08X}、頂点 {} 個）", how, a_actor, restored);
+				logger::debug("    切り済みの頂点を {} で戻した（NPC {:08X}、頂点 {} 個）", how, a_actor, restored);
 			}
 		} else if (!own) {
 			// 別 NPC の元と比べて書き換えの痕が無い＝この NPC の元がそのまま見えている。この NPC の元として覚える（体型モーフの位置も含めて）
 			g_pristine[key].assign(a_b->rawVertexData, a_b->rawVertexData + bytes);
-			logger::info("    元を覚えた: NPC {:08X}、頂点 {}、面ありの鍵 {:016X}（別 NPC の元と同じ・痕なし）", a_actor, n, key.second);
+			logger::debug("    元を覚えた: NPC {:08X}、頂点 {}、面ありの鍵 {:016X}（別 NPC の元と同じ・痕なし）", a_actor, n, key.second);
 		}
 		return restored;
 	}

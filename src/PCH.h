@@ -4,6 +4,7 @@
 #include <SKSE/SKSE.h>
 
 #include <spdlog/sinks/basic_file_sink.h>
+#include <spdlog/sinks/rotating_file_sink.h>
 
 using namespace std::literals;
 namespace logger = SKSE::log;

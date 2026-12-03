@@ -176,7 +176,7 @@ namespace Underwear
 					}
 				}
 				ok = hi > lo && lo >= 40.0f && hi - lo <= 60.0f;
-				logger::info("  下着: 形を調べた {} → 肌でない部分 z {:.1f}〜{:.1f}（{}）", a_path, lo, hi, ok ? "短い。下着とみなせる" : "下着の形でない");
+				logger::debug("  下着: 形を調べた {} → 肌でない部分 z {:.1f}〜{:.1f}（{}）", a_path, lo, hi, ok ? "短い。下着とみなせる" : "下着の形でない");
 			}
 			g_shapeOk[key] = ok;
 			return ok;
@@ -527,7 +527,7 @@ namespace Underwear
 				r = { used >= 3 && worst <= 1.0f,
 					std::format("頂点の数が違う（{} と {}）、高さ {} か所の幅の差 最大 {:.2f}（z {:.0f}）", u.largest.size() / 3, b.largest.size() / 3, used, worst, worstZ) };
 			}
-			logger::info("  下着の体型: {} と素の体 {} → {}（{}）", a_uw, a_body, r.first ? "合う" : "合わない", r.second);
+			logger::debug("  下着の体型: {} と素の体 {} → {}（{}）", a_uw, a_body, r.first ? "合う" : "合わない", r.second);
 			return g_fit[key] = std::move(r);
 		}
 
@@ -566,7 +566,7 @@ namespace Underwear
 		std::sort(g_pool.begin(), g_pool.end(), [](auto a, auto b) { return a->GetFormID() < b->GetFormID(); });
 		logger::info("下着: ランダムに割り当てる一覧 {} 個", g_pool.size());
 		for (auto a : g_pool) {
-			logger::info("  下着の候補: {} ({:08X})", a->GetName(), a->GetFormID());
+			logger::debug("  下着の候補: {} ({:08X})", a->GetName(), a->GetFormID());
 		}
 		LoadDav();
 	}
@@ -642,10 +642,10 @@ namespace Underwear
 			c.how = bestHow;
 			c.arma = ApplyDav(a_actor, bestArmo, bestArma, race, c.how);
 			c.path = StripMeshes(c.arma->bipedModels[RE::SEXES::kFemale].GetModel());
-			logger::info("  下着: {} ({:08X}) ArmorAddon {:08X} {} ← {}", bestArmo->GetName(), bestArmo->GetFormID(), c.arma->GetFormID(), c.path, c.how);
+			logger::debug("  下着: {} ({:08X}) ArmorAddon {:08X} {} ← {}", bestArmo->GetName(), bestArmo->GetFormID(), c.arma->GetFormID(), c.path, c.how);
 			if (!body.empty()) {
 				if (auto& fit = BodyFits(body, c.path, a_top); !fit.first) {
-					logger::info("  下着: 警告: NPC の持っている下着の体型が素の体 {} と合わない（{}）。そのまま使う", body, fit.second);
+					logger::debug("  下着: 警告: NPC の持っている下着の体型が素の体 {} と合わない（{}）。そのまま使う", body, fit.second);
 				}
 			}
 		} else if (!g_pool.empty()) {
@@ -675,7 +675,7 @@ namespace Underwear
 					fits.push_back(std::move(f));
 				}
 			}
-			logger::info("  下着: ランダムの候補 {} 着（種族に合う物 {} 着）のうち体型が合う {} 着（素の体 {}）", g_pool.size(), raced, fits.size(),
+			logger::debug("  下着: ランダムの候補 {} 着（種族に合う物 {} 着）のうち体型が合う {} 着（素の体 {}）", g_pool.size(), raced, fits.size(),
 				body.empty() ? std::string("不明") : body);
 			if (!fits.empty()) {
 				const auto k = static_cast<std::size_t>(Mix(id) % fits.size());
@@ -684,14 +684,14 @@ namespace Underwear
 				c.arma = f.arma;
 				c.path = f.path;
 				c.how = std::format("ランダム（体型が合う {} 着の {} 番目）{}", fits.size(), k + 1, f.how);
-				logger::info("  下着: {} ({:08X}) ArmorAddon {:08X} {} ← {}", f.armo->GetName(), f.armo->GetFormID(), c.arma->GetFormID(), c.path, c.how);
+				logger::debug("  下着: {} ({:08X}) ArmorAddon {:08X} {} ← {}", f.armo->GetName(), f.armo->GetFormID(), c.arma->GetFormID(), c.path, c.how);
 			} else {
 				c.how = "無し";
-				logger::info("  下着: 体型が合うランダムの候補が無い → 裸の帯");
+				logger::debug("  下着: 体型が合うランダムの候補が無い → 裸の帯");
 			}
 		} else {
 			c.how = "無し";
-			logger::info("  下着: 見つからない（所持品・服装に無く、ランダムの一覧も空）→ 裸の帯");
+			logger::debug("  下着: 見つからない（所持品・服装に無く、ランダムの一覧も空）→ 裸の帯");
 		}
 		return g_cache[id] = std::move(c);
 	}

@@ -12,11 +12,7 @@ namespace Band
 	// 帯の肌の色・テクスチャを NPC に合わせる。服の中の肌の shape の材質を写す（無ければ NPC の体の色と ArmorAddon の肌のテクスチャ）。
 	// 材質は NPC ごとに別の写しにしてから付ける（共有の材質を変えると全員変わる）
 	void MatchSkin(RE::Actor* a_actor, RE::NiAVObject* a_outfit);
-	// 起動時（kDataLoaded）: 女性の体 nif（衣服を着うる人型の女性 NPC の skin）ごとに、帯ファイル（z=0〜a_top）を先に書き出す。
-	// あわせて、帯のファイルがゲームのファイルシステムから見えるかをログに出す
-	// プラグイン読み込み時（ゲームの初期化より前）: 前回保存した体の一覧と標準の女性の体の帯ファイルを、ディスクから直接読んで書き出す
-	// （この時点で書いたファイルは、その起動から Demand で読める見込み）
-	void EarlyPrepare(float a_top);
+	// 起動時（kDataLoaded）: 帯の範囲（z=0〜a_top）を決める。ファイルは書き出さない（帯はファイル無しで作る。予備のファイル方式は使うときだけ書く）
 	// a_freezeJiggle: 帯の揺れ骨（末端の骨）を親の骨で動かす（帯は体 nif ごとの共有の複製なので全 NPC 共通になる）
 	void Prepare(float a_top, bool a_freezeJiggle);
 	// 縮めたスカート（全部の shape をまとめて）を A ライン（お尻で膨らみ、その下は斜めにまっすぐ広がる）にする。Skirt::ALine。
@@ -56,7 +52,8 @@ namespace Band
 		int  attached{ 0 };         // いまも根に付いている帯の shape の数
 		int  total{ 0 };            // 付けた帯の shape の数
 	};
-	Status Check(RE::Actor* a_actor);
+	// a_checkMorph: 体型モーフ（RaceMenu / OBody）が変わったかも見る（モーフの列挙は重い）
+	Status Check(RE::Actor* a_actor, bool a_checkMorph = true);
 	// 縮める服を着ていなくなった・設定で無効にした・帯の上端を変えたときに、付けた帯を外す（a_why はログ用の理由）
 	void Detach(RE::Actor* a_actor, const char* a_why = "縮める服を着ていない");
 	// 除外・個別設定の NPC の服を、同じ服の別 NPC と共有しない独立した頂点データに差し替える。差し替えた shape の数

@@ -16,6 +16,8 @@
 #include <set>
 
 #include <chrono>
+#include <condition_variable>
+#include <filesystem>
 #include <deque>
 #include <mutex>
 #include <fstream>
@@ -58,6 +60,11 @@ namespace Probe
 			int   hemStyle{ 1 };           // 裾の切り方: 0 = ラフ / 1 = 水平（既定）
 			int   targetHotkey{ 87 };      // 目の前の NPC の個別設定メニューを開くキー（DXScanCode。既定 87 = F11、0 で無効）
 			bool  learnAdjustPower{ false };  // VR・パッド向けの調整パワーを習得する
+#ifdef MINISKIRT_DEVTOOLS
+			bool  debugLog{ true };        // 詳しいログ（NPC ごとの判定・帯・時間の内訳）も出す。開発用のビルドでは既定で出す
+#else
+			bool  debugLog{ false };       // 詳しいログ（NPC ごとの判定・帯・時間の内訳）も出す（ini debug_log）
+#endif
 		};
 		Cfg g_cfg;
 		float g_curLengthPct{ 40.0f };  // 現在処理中の NPC に適用するスカート丈（%）
@@ -166,6 +173,8 @@ namespace Probe
 					g_cfg.cutCloth = B(val);
 				} else if (key == "hem_style") {
 					g_cfg.hemStyle = std::atoi(val.c_str());
+				} else if (key == "debug_log") {
+					g_cfg.debugLog = B(val);
 				}
 			});
 			const bool mcm = ReadIni(kMcmSettings, [](const std::string& key, const std::string& val) {
@@ -209,6 +218,8 @@ namespace Probe
 			g_cfg.hem = HemFromLength(g_cfg.lengthPct);
 			g_curLengthPct = g_cfg.lengthPct;
 			g_curHem = g_cfg.hem;
+			// 普段は要点だけをログに出す（NPC ごとの細かいログは debug。ini の debug_log=1 で出す）
+			spdlog::set_level(g_cfg.debugLog ? spdlog::level::debug : spdlog::level::info);
 			logger::info("設定: 有効={} スカート丈 {}%（すその高さ hem={:.1f}{}）、お尻のゆとり hip_ease={}、広がり角度 flare_angle={}°、下着を着ける={}、年配の女性を外す={}（MCM の設定ファイル {}）", g_cfg.enabled,
 				g_cfg.lengthPct, g_cfg.hem, FullLength() ? "、元の長さのまま脚だけ体の脚にする" : "", g_cfg.hipEase, g_cfg.flareAngle,
 				g_cfg.underwear, g_cfg.excludeElderly, mcm ? "あり" : "なし");
@@ -242,13 +253,13 @@ namespace Probe
 			auto       desc = a_buf->vertexDesc;
 			const auto stride = desc.GetSize();
 			if (!desc.HasFlag(RE::BSGraphics::Vertex::VF_SKINNED)) {
-				logger::info("    重み: 皮の重みが無い頂点なので写さない");
+				logger::debug("    重み: 皮の重みが無い頂点なので写さない");
 				return;
 			}
 			const auto off = desc.GetAttributeOffset(RE::BSGraphics::Vertex::VA_SKINNING);
 			const auto n = static_cast<std::uint32_t>(a_pos0.size());
 			if (off + 12 > stride) {
-				logger::info("    重み: 重みの位置 {} が頂点の大きさ {} を超えるので写さない", off, stride);
+				logger::debug("    重み: 重みの位置 {} が頂点の大きさ {} を超えるので写さない", off, stride);
 				return;
 			}
 			// 頂点 → 区画（区画ごとの面の番号から）
@@ -256,7 +267,7 @@ namespace Probe
 			for (std::uint32_t i = 0; i < a_part->numPartitions; ++i) {
 				auto& p = a_part->partitions[i];
 				if (!p.buffData || !p.buffData->rawIndexData || !p.bones) {
-					logger::info("    重み: 区画{} の面か骨の一覧が無いので写さない", i);
+					logger::debug("    重み: 区画{} の面か骨の一覧が無いので写さない", i);
 					return;
 				}
 				for (std::uint32_t t = 0; t < static_cast<std::uint32_t>(p.triangles) * 3; ++t) {
@@ -366,7 +377,7 @@ namespace Probe
 				std::memcpy(raw + static_cast<std::size_t>(v) * stride + off, out, 12);
 				++copied;
 			}
-			logger::info("    重み: 動いた頂点 {} 個のうち {} 個に近い頂点の重みを写した（骨を付け替えられず元のまま {}、区画不明 {}）", moved, copied, failed, noPart);
+			logger::debug("    重み: 動いた頂点 {} 個のうち {} 個に近い頂点の重みを写した（骨を付け替えられず元のまま {}、区画不明 {}）", moved, copied, failed, noPart);
 		}
 
 		void ProcessGeometry(RE::BSGeometry* a_geo, const std::string& a_who)
@@ -375,21 +386,21 @@ namespace Probe
 			auto  skin = rd.skinInstance.get();
 			const std::string name = a_geo->name.c_str();
 			if (!skin || !skin->skinPartition) {
-				logger::info("  [{}] 皮なし（または区画なし）", name);
+				logger::debug("  [{}] 皮なし（または区画なし）", name);
 				return;
 			}
 			if (std::string why; !Layout::Check(skin, why)) {
-				logger::info("  [{}] 皮の構造体が前提と合わないので処理しない（{}）", name, why);
+				logger::debug("  [{}] 皮の構造体が前提と合わないので処理しない（{}）", name, why);
 				return;
 			}
 			// シェーダーの無い shape は描かれない（SMP の当たり用の VirtualBody・VirtualLegs など）。服として数えない
 			// （脚を囲む当たり用の形を見てズボンと判定し、服ごと外していた）
 			if (!rd.shaderProperty) {
-				if (g_dry) logger::info("  [{}] シェーダーが無い（描かれない当たり用など）→ 服として見ない", name);
+				if (g_dry) logger::debug("  [{}] シェーダーが無い（描かれない当たり用など）→ 服として見ない", name);
 				return;
 			}
 			auto part = skin->skinPartition.get();
-			if (g_dry) logger::info("  [{}] 区画 {} 個、頂点 {}、rendererData={}", name, part->numPartitions, part->vertexCount,
+			if (g_dry) logger::debug("  [{}] 区画 {} 個、頂点 {}、rendererData={}", name, part->numPartitions, part->vertexCount,
 				static_cast<const void*>(rd.rendererData));
 
 			// 区画は同じ頂点バッファを共有しているので、重複を除く
@@ -408,11 +419,11 @@ namespace Probe
 				if (vb) {
 					vb->GetDesc(&bd);
 				}
-				if (g_dry) logger::info("    バッファ {}: stride={} 頂点の写し(CPU)={} vb={} usage={} cpuAccess={} byteWidth={} flags=0x{:X}",
+				if (g_dry) logger::debug("    バッファ {}: stride={} 頂点の写し(CPU)={} vb={} usage={} cpuAccess={} byteWidth={} flags=0x{:X}",
 					static_cast<const void*>(buf), stride, static_cast<const void*>(buf->rawVertexData), static_cast<const void*>(vb),
 					static_cast<int>(bd.Usage), bd.CPUAccessFlags, bd.ByteWidth, static_cast<unsigned>(desc.GetFlags()));
 				if (!buf->rawVertexData || !stride) {
-					logger::info("    → CPU 側の頂点が無いので読めない");
+					logger::debug("    → CPU 側の頂点が無いので読めない");
 					continue;
 				}
 				const std::uint32_t n = part->vertexCount ? part->vertexCount : (bd.ByteWidth / stride);
@@ -453,7 +464,7 @@ namespace Probe
 				// 縮めたスカートとして扱う。帯はこの NPC の 3D に付ける必要がある
 				if (auto e = Verts::Owned(buf, n); e && e->shortened && e->trim && g_cfg.apply) {
 					if (!g_dry) {
-						logger::info("    → 裾の飾りは書き換え済み（別の NPC と共有している頂点バッファ）");
+						logger::debug("    → 裾の飾りは書き換え済み（別の NPC と共有している頂点バッファ）");
 					}
 					continue;  // 全部切ってある。スカートとしては扱わない
 				}
@@ -462,7 +473,7 @@ namespace Probe
 						g_skirts.push_back(a_geo);
 					}
 					if (!g_dry) {
-						logger::info("    → 書き換え済み（別の NPC と共有している頂点バッファ）");
+						logger::debug("    → 書き換え済み（別の NPC と共有している頂点バッファ）");
 						g_hemNew = (std::min)(g_hemNew, e->hemNew);
 						g_anyCut = g_anyCut || e->cut;
 					}
@@ -483,12 +494,12 @@ namespace Probe
 				// ズボンではないスリット入りの後ろスカート等）が切られずに残ると二重スカートになるため、一緒に切る
 				if (!g_dry && !isSkin && !res.isSkirt && res.spansCenter &&
 					(res.reason == "裾が広がらない" || (res.reason.rfind("脚が分かれている", 0) == 0 && !res.wrapsLegs))) {
-					logger::info("    → [{}] は同じ衣装の別レイヤーのスカート（{}、広がり {:.2f}）→ 二重スカートを防ぐため一緒に切る", name, res.reason, res.flare);
+					logger::debug("    → [{}] は同じ衣装の別レイヤーのスカート（{}、広がり {:.2f}）→ 二重スカートを防ぐため一緒に切る", name, res.reason, res.flare);
 					res.isSkirt = true;
 				}
 				if (g_dry) {
 					g_usAnalyze += UsSince(tAnalyze);
-					logger::info("    判定: {}（裾 z={:.1f}、広がり {:.2f}）", res.reason, res.hemZ, res.flare);
+					logger::debug("    判定: {}（裾 z={:.1f}、広がり {:.2f}）", res.reason, res.hemZ, res.flare);
 				}
 				// スカート状の部品があるだけでなく、下半身にズボン状の物（肌でない shape で脚が分かれている）が無いことも条件にする（服も鎧も。
 				// 物乞いのローブのように、スカートの下にズボンをはいている服は、短くしても脚は布のままで、中に素肌が無い）
@@ -496,10 +507,10 @@ namespace Probe
 				if (g_dry && res.reason.rfind("脚が分かれている", 0) == 0) {
 					const bool isSkinShape = isSkin;
 					if (!isSkinShape && !res.wrapsLegs) {
-						logger::info("    [{}] は脚が分かれて見えるが、脚を包んでいない（垂れた布など）→ ズボンとはみなさない", name);
+						logger::debug("    [{}] は脚が分かれて見えるが、脚を包んでいない（垂れた布など）→ ズボンとはみなさない", name);
 					} else if (!isSkinShape) {
 						g_pants = true;
-						logger::info("    {}: [{}] は肌でなく脚が分かれている（ズボン状）→ この{}は対象外", g_armorMode ? "鎧" : "服", name, g_armorMode ? "鎧" : "服");
+						logger::debug("    {}: [{}] は肌でなく脚が分かれている（ズボン状）→ この{}は対象外", g_armorMode ? "鎧" : "服", name, g_armorMode ? "鎧" : "服");
 					}
 				}
 				// スカートと判定された shape でも、中に片脚ずつ囲む筒（ズボン）があれば対象外（首長の服 02・サルモールのローブは、
@@ -528,7 +539,7 @@ namespace Probe
 					const bool tubes = !early && Skirt::LegTubes(pos, tris, g_cfg.waist);
 					if (tubes) {
 						g_pants = true;
-						logger::info("    {}: [{}] の中に片脚ずつ囲む筒がある（ズボン）→ この{}は対象外", g_armorMode ? "鎧" : "服", name, g_armorMode ? "鎧" : "服");
+						logger::debug("    {}: [{}] の中に片脚ずつ囲む筒がある（ズボン）→ この{}は対象外", g_armorMode ? "鎧" : "服", name, g_armorMode ? "鎧" : "服");
 					} else {
 						// 左右別の脚の筒（腰まで届かない shape・部品でも見る。上着の裾の下の脚の筒、チャップスなど）。
 						// 腰で左右 2 本そろう形しか見ない LegTubes では見つからない
@@ -542,12 +553,12 @@ namespace Probe
 							}
 							if (Skirt::SingleLegTube(pos, pt, bw)) {
 								g_pants = true;
-								logger::info("    {}: [{}] に片脚を囲む筒がある（頂点 {}、幅 {:.1f}×{:.1f}、z {:.1f}〜{:.1f}）→ ズボン。この{}は対象外", g_armorMode ? "鎧" : "服",
+								logger::debug("    {}: [{}] に片脚を囲む筒がある（頂点 {}、幅 {:.1f}×{:.1f}、z {:.1f}〜{:.1f}）→ ズボン。この{}は対象外", g_armorMode ? "鎧" : "服",
 									name, pt.verts.size(), pt.xSpan(), pt.ySpan(), pt.zmin, pt.zmax, g_armorMode ? "鎧" : "服");
 								break;
 							}
 							const auto c = Skirt::MidCenter(pos, pt);
-							logger::info("    [{}] の片側の部品は片脚の筒でない（頂点 {}、幅 {:.1f}×{:.1f}、z {:.1f}〜{:.1f}、中心 ({:.1f}, {:.1f})、囲み {}/18、骨 {}）", name, pt.verts.size(),
+							logger::debug("    [{}] の片側の部品は片脚の筒でない（頂点 {}、幅 {:.1f}×{:.1f}、z {:.1f}〜{:.1f}、中心 ({:.1f}, {:.1f})、囲み {}/18、骨 {}）", name, pt.verts.size(),
 								pt.xSpan(), pt.ySpan(), pt.zmin, pt.zmax, c[0], c[1], Skirt::SelfCoverage(pos, pt), static_cast<int>(Skirt::MainBone(pt, bw)));
 						}
 					}
@@ -567,10 +578,10 @@ namespace Probe
 						const auto r2 = Skirt::Analyze(body, maxZ + 6.0f, 0.0f);  // 自分の上端を腰とみなして、輪か（つながっているか）、脚が分かれているかを見る
 						if ((r2.isSkirt || (r2.reason == "裾が広がらない" && r2.spansCenter)) && maxZ < g_curHem && !FullLength()) {  // 丈 100% は何も切らない（切り線 z=6 より下の飾りまで消してしまう）
 							trim = true;
-							if (g_dry) logger::info("    裾の飾り: [{}]（輪、上端 z={:.1f} が切り線 {:.0f} より下）→ スカートと同じに切って消す", name, maxZ, g_curHem);
+							if (g_dry) logger::debug("    裾の飾り: [{}]（輪、上端 z={:.1f} が切り線 {:.0f} より下）→ スカートと同じに切って消す", name, maxZ, g_curHem);
 						} else if (g_armorMode && g_dry && maxZ >= 45.0f && r2.reason.rfind("脚が分かれている", 0) == 0) {
 							g_pants = true;
-							logger::info("    鎧: [{}] は肌でなく脚が分かれている（脚甲など、上端 z={:.1f}）→ この鎧は対象外", name, maxZ);
+							logger::debug("    鎧: [{}] は肌でなく脚が分かれている（脚甲など、上端 z={:.1f}）→ この鎧は対象外", name, maxZ);
 						}
 					}
 				}
@@ -607,7 +618,7 @@ namespace Probe
 					}
 					if (nParts) {
 						trim = true;
-						logger::info("    裾の飾り: [{}] の部品 {} 個（頂点 {}）が丸ごと切り線 {:.0f} より下 → 消す", name, nParts, nVerts, g_curHem);
+						logger::debug("    裾の飾り: [{}] の部品 {} 個（頂点 {}）が丸ごと切り線 {:.0f} より下 → 消す", name, nParts, nVerts, g_curHem);
 					}
 				}
 				if ((!res.isSkirt && !trim) || !g_cfg.apply) {
@@ -623,7 +634,7 @@ namespace Probe
 					continue;
 				}
 				if (auto e = Verts::Owned(buf, n); e && e->shortened) {
-					logger::info("    → 書き換え済み");
+					logger::debug("    → 書き換え済み");
 					g_hemNew = (std::min)(g_hemNew, e->hemNew);
 					g_anyCut = g_anyCut || e->cut;
 					g_shortened = true;  // 縮めたスカートを着ている（帯が外れていれば付け直す）
@@ -641,7 +652,7 @@ namespace Probe
 					if (auto prop = a_geo->GetGeometryRuntimeData().shaderProperty.get()) {
 						if (!prop->flags.all(RE::BSShaderProperty::EShaderPropertyFlag::kTwoSided)) {
 							prop->flags.set(RE::BSShaderProperty::EShaderPropertyFlag::kTwoSided);
-							logger::info("    [{}] 両面描画にした", a_geo->name.c_str());
+							logger::debug("    [{}] 両面描画にした", a_geo->name.c_str());
 						}
 					}
 				}
@@ -667,7 +678,7 @@ namespace Probe
 				}
 				ent.sleeve = sleeve;
 				// 形（A ライン）は、全部のスカートを縮めたあとで Band::ShapeSkirt がまとめて作る。すき間の押し出し（Band::FitSkirt）はそのあと
-				logger::info("    → 裾 z={:.1f} → {:.1f}", res.hemZ, hemNew);
+				logger::debug("    → 裾 z={:.1f} → {:.1f}", res.hemZ, hemNew);
 				for (std::uint32_t v = 0; v < pos.size(); ++v) {
 					float* f = reinterpret_cast<float*>(buf->rawVertexData + static_cast<std::size_t>(v) * stride);
 					f[0] = pos[v].x - fo[0];
@@ -682,10 +693,10 @@ namespace Probe
 				g_shortened = true;
 				// GPU 側へ反映（新しい頂点バッファを作って差し替える）
 				if (!vb) {
-					logger::info("    → CPU 側だけ書き換えた（GPU の頂点バッファが無い）");
+					logger::debug("    → CPU 側だけ書き換えた（GPU の頂点バッファが無い）");
 					continue;
 				}
-				logger::info("    → {}", Verts::Upload(buf, n, part) ? "GPU の頂点バッファを作り直して差し替えた" : "GPU に反映できない");
+				logger::debug("    → {}", Verts::Upload(buf, n, part) ? "GPU の頂点バッファを作り直して差し替えた" : "GPU に反映できない");
 			}
 		}
 
@@ -767,7 +778,7 @@ namespace Probe
 				restored += Verts::Refresh(geo, buf, a_actor);
 			}
 			if (restored) {
-				logger::info("  {}: 3D が作り直されて消した頂点（NaN・1 点に集めた頂点）が残っていたので、覚えておいた元に戻した（頂点 {} 個）", a_who, restored);
+				logger::debug("  {}: 3D が作り直されて消した頂点（NaN・1 点に集めた頂点）が残っていたので、覚えておいた元に戻した（頂点 {} 個）", a_who, restored);
 			}
 		}
 
@@ -982,9 +993,9 @@ namespace Probe
 			g_usSleeve = g_usAnalyze = g_usTubes = 0;
 			Walk(obj.partClone.get(), who);
 			g_dry = false;
-			logger::info("  判定の時間: 袖の見分け {} µs、形の判定 {} µs、ズボンの検出 {} µs", g_usSleeve, g_usAnalyze, g_usTubes);
+			logger::debug("  判定の時間: 袖の見分け {} µs、形の判定 {} µs、ズボンの検出 {} µs", g_usSleeve, g_usAnalyze, g_usTubes);
 			if (g_pants) {
-				logger::info("  下にズボン状の物を着ているので対象外（スカートの中が素肌でない）");
+				logger::debug("  下にズボン状の物を着ているので対象外（スカートの中が素肌でない）");
 				Band::Detach(actor);  // 前に帯を付けていれば外す
 				return false;
 			}
@@ -1000,7 +1011,7 @@ namespace Probe
 					if (ok) {
 						Band::MatchSkin(actor, obj.partClone.get());
 					}
-					logger::info("  切られた服（元の頂点が見つからず戻せない）なので、帯は外さない（帯 {}）", ok ? "あり" : "を用意できない");
+					logger::debug("  切られた服（元の頂点が見つからず戻せない）なので、帯は外さない（帯 {}）", ok ? "あり" : "を用意できない");
 					return false;
 				}
 				Band::Detach(actor);  // スカートでない服に着替えた
@@ -1017,7 +1028,7 @@ namespace Probe
 				}
 				if (!DevFlags::On(DevFlags::kNoBand)) {
 					if (!Band::Attach(actor, underwear)) {
-						logger::info("  → 帯（裸の体）を用意できないので、この NPC のスカートは縮めない（ロングのまま）。帯ファイルが次の起動から読めれば短くなる");
+						logger::debug("  → 帯（裸の体）を用意できないので、この NPC のスカートは縮めない（ロングのまま）。帯ファイルが次の起動から読めれば短くなる");
 						return false;
 					}
 					if (!DevFlags::On(DevFlags::kNoSkin)) {
@@ -1026,7 +1037,7 @@ namespace Probe
 				}
 			}
 			if (DevFlags::On(DevFlags::kNoShorten)) {
-				logger::info("  開発用フラグ: 帯だけ付けて、スカートは縮めない");
+				logger::debug("  開発用フラグ: 帯だけ付けて、スカートは縮めない");
 				return false;
 			}
 			a_job.id = a_id;
@@ -1082,15 +1093,15 @@ namespace Probe
 			}
 			a_job.us[a_k] = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
 			if (a_k == 3) {
-				logger::info("  処理の内訳（段ごと）: 判定・帯 {} µs、縮め {} µs、A ライン {} µs、押し出し {} µs", a_job.us[0], a_job.us[1], a_job.us[2], a_job.us[3]);
+				logger::debug("  処理の内訳（段ごと）: 判定・帯 {} µs、縮め {} µs、A ライン {} µs、押し出し {} µs", a_job.us[0], a_job.us[1], a_job.us[2], a_job.us[3]);
 			}
 		}
 
 		void Step(std::shared_ptr<Job> a_job, int a_k, std::function<void(bool)> a_done)
 		{
-			logger::info("  {}: {} 段目", a_job->who, a_k + 1);  // ゲームが固まったとき、どの段の最中だったかを見分ける
+			logger::debug("  {}: {} 段目", a_job->who, a_k + 1);  // ゲームが固まったとき、どの段の最中だったかを見分ける
 			if (!StillSame(*a_job)) {
-				logger::info("  {}: 処理の途中で 3D が変わった（作り直し・着替え・別の処理）ので、やり直す", a_job->who);
+				logger::debug("  {}: 処理の途中で 3D が変わった（作り直し・着替え・別の処理）ので、やり直す", a_job->who);
 				Enqueue(500, a_job->id);
 				a_done(false);
 				return;
@@ -1126,12 +1137,57 @@ namespace Probe
 			Later(1, [job, a_done] { Step(job, 1, a_done); });
 		}
 
+		// 待ってからゲームの主スレッドで行う。待つのは 1 本の常駐スレッドで（以前は呼ぶたびにスレッドを作って捨てていた。
+		// 2 秒ごとの定期確認だけで 1 時間に約 1,800 本、NPC 1 人の処理でも 6〜7 本）
+		struct Timer
+		{
+			std::mutex                                                               m;
+			std::condition_variable                                                  cv;
+			std::multimap<std::chrono::steady_clock::time_point, std::function<void()>> q;  // 同じ時刻の物は入れた順
+			bool                                                                     started{ false };
+
+			void Run()
+			{
+				std::unique_lock l(m);
+				for (;;) {
+					if (q.empty()) {
+						cv.wait(l);
+						continue;
+					}
+					const auto due = q.begin()->first;
+					if (std::chrono::steady_clock::now() < due) {
+						cv.wait_until(l, due);
+						continue;
+					}
+					auto fn = std::move(q.begin()->second);
+					q.erase(q.begin());
+					l.unlock();
+					if (auto tasks = SKSE::GetTaskInterface()) {
+						tasks->AddTask(std::move(fn));
+					}
+					l.lock();
+				}
+			}
+		};
+		// ゲームの終了まで手放さない（終了時に、待っているスレッドより先に壊さない）
+		Timer& GetTimer()
+		{
+			static Timer* s_timer = new Timer();
+			return *s_timer;
+		}
+
 		void Later(int a_ms, std::function<void()> a_fn)
 		{
-			std::thread([a_ms, fn = std::move(a_fn)] {
-				std::this_thread::sleep_for(std::chrono::milliseconds(a_ms));
-				SKSE::GetTaskInterface()->AddTask(fn);
-			}).detach();
+			auto& t = GetTimer();
+			{
+				std::lock_guard l(t.m);
+				t.q.emplace(std::chrono::steady_clock::now() + std::chrono::milliseconds(a_ms), std::move(a_fn));
+				if (!t.started) {
+					t.started = true;
+					std::thread([&t] { t.Run(); }).detach();
+				}
+			}
+			t.cv.notify_one();
 		}
 
 		// 読み込み画面（ドアの出入り・場面転換）の最中は、NPC の 3D を触らない。ゲームが NPC の 3D・装備を作り直している最中に
@@ -1153,8 +1209,9 @@ namespace Probe
 			return ui && ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME);
 		}
 
-		// 体スロットの服のうち、縮めた頂点バッファの shape の数
-		int CountShortened(RE::Actor* a_actor)
+		// 体スロットの服のうち、縮めた頂点バッファの shape の数。
+		// a_quick: 2 秒ごとの定期確認用。頂点の中身を全部ハッシュせず、間引いた所だけで「自分が書いた物のままか」を見る（Verts::OwnedQuick）
+		int CountShortened(RE::Actor* a_actor, bool a_quick = false)
 		{
 			auto& biped = a_actor->GetCurrentBiped();
 			if (!biped) {
@@ -1169,7 +1226,9 @@ namespace Probe
 				if (auto geo = a->AsGeometry()) {
 					auto skin = geo->GetGeometryRuntimeData().skinInstance.get();
 					if (skin && skin->skinPartition && skin->skinPartition->numPartitions) {
-						auto e = Verts::Owned(skin->skinPartition->partitions[0].buffData, skin->skinPartition->vertexCount);
+						auto buf = skin->skinPartition->partitions[0].buffData;
+						const auto cnt = skin->skinPartition->vertexCount;
+						auto e = a_quick ? Verts::OwnedQuick(buf, cnt) : Verts::Owned(buf, cnt);
 						n += (e && e->shortened) ? 1 : 0;
 					}
 				}
@@ -1181,27 +1240,6 @@ namespace Probe
 			};
 			walk(obj.partClone.get());
 			return n;
-		}
-
-		// 帯を付けたあとで外れていないか（3D の作り直し・装備の付け直しなど）。外れていたらもう一度処理する
-		void CheckActor(RE::FormID a_id, int a_sec)
-		{
-			if (GameBusy()) {
-				Later(1000, [a_id, a_sec] { CheckActor(a_id, a_sec); });
-				return;
-			}
-			auto actor = RE::TESForm::LookupByID<RE::Actor>(a_id);
-			if (!actor || !actor->Get3D()) {
-				return;
-			}
-			const auto st = Band::Check(actor);
-			const int  shortened = CountShortened(actor);
-			logger::info("確認 {} 秒後: {} ({:08X}) 帯の記録={} 3D の根が同じ={} 帯の shape 付いている {}/{} 縮めたスカート shape {} 個", a_sec,
-				actor->GetDisplayFullName(), a_id, st.known ? "あり" : "なし", st.rootSame ? "はい" : "いいえ", st.attached, st.total, shortened);
-			if ((st.known && (!st.rootSame || st.attached < st.total)) || shortened == 0) {
-				logger::info("  → 外れた／作り直されたので、もう一度処理する");
-				Enqueue(0, a_id);
-			}
 		}
 
 		void Enqueue(int a_delayMs, RE::FormID a_id);
@@ -1232,7 +1270,7 @@ namespace Probe
 					continue;
 				}
 				s_found.insert(id);
-				logger::info("走査: 読み込みの通知が来ていない女性 NPC {} ({:08X}、元 {:08X}) を見つけた。処理に回す", a->GetDisplayFullName(), id, base->GetFormID());
+				logger::debug("走査: 読み込みの通知が来ていない女性 NPC {} ({:08X}、元 {:08X}) を見つけた。処理に回す", a->GetDisplayFullName(), id, base->GetFormID());
 				Enqueue(500, id);
 			}
 		}
@@ -1257,8 +1295,9 @@ namespace Probe
 				if (!actor || !actor->Get3D()) {
 					continue;
 				}
-				const auto st = Band::Check(actor);
-				if (CountShortened(actor) > 0 && !(st.known && (!st.rootSame || st.attached < st.total || st.morphChanged))) {
+				// 体型モーフ（RaceMenu / OBody）の列挙は重いので 10 秒ごと。3D の作り直し・帯が外れたかは毎回（軽い）
+				const auto st = Band::Check(actor, s_ticks % 5 == 0);
+				if (CountShortened(actor, true) > 0 && !(st.known && (!st.rootSame || st.attached < st.total || st.morphChanged))) {
 					continue;
 				}
 				logger::info("定期確認: {} ({:08X}) の {} ので、もう一度処理する（帯の記録={} 根が同じ={} 帯 {}/{} モーフ変化={}）", actor->GetDisplayFullName(), id,
@@ -1274,10 +1313,8 @@ namespace Probe
 			ProcessActor(a_id, [a_id, a_after](bool a_completed) {
 				auto actor = RE::TESForm::LookupByID<RE::Actor>(a_id);
 				if (a_completed && actor) {
-					if (CountShortened(actor) > 0) {
-						Later(3000, [a_id] { CheckActor(a_id, 3); });
-						Later(30000, [a_id] { CheckActor(a_id, 30); });
-					} else {
+					// 3D の作り直し・帯が外れたかは、2 秒ごとの定期確認（Tick）で見る（以前の 3 秒後・30 秒後の個別の確認は重なっていたのでやめた）
+					if (CountShortened(actor) == 0) {
 						g_skirtActors.erase(a_id);  // 縮める服でなくなった（着替えなど）
 					}
 				}
@@ -1321,7 +1358,7 @@ namespace Probe
 					}
 				}
 				if (ms >= 15) {
-					logger::info("処理の経過: {:08X} 始めてから終わるまで {} ms（段ごとにフレームを分けた。あと {} 人待ち）", id, ms, waiting);
+					logger::debug("処理の経過: {:08X} 始めてから終わるまで {} ms（段ごとにフレームを分けた。あと {} 人待ち）", id, ms, waiting);
 				}
 				if (more) {
 					Later(50, [] { Pump(); });
@@ -1464,7 +1501,7 @@ namespace Probe
 			for (const auto id : std::vector<RE::FormID>(g_seen.begin(), g_seen.end())) {
 				auto actor = RE::TESForm::LookupByID<RE::Actor>(id);
 				if (!actor || !actor->Get3D()) {
-					logger::info("設定の読み直し: {:08X} は{}ので、次に読み込まれたときに処理する", id, actor ? "3D が無い" : "見つからない");
+					logger::debug("設定の読み直し: {:08X} は{}ので、次に読み込まれたときに処理する", id, actor ? "3D が無い" : "見つからない");
 					continue;
 				}
 				++loaded;
@@ -1505,18 +1542,10 @@ namespace Probe
 		}
 
 		// メニュー（MCM のある Journal Menu）を閉じたら設定ファイルを読み直す（MCM Helper はスクリプト無しでも値をファイルに書くので、
-		// ESP には MCM Helper の MCM_ConfigBase をそのまま付けている）。ModEvent MiniSkirt_SettingChanged が来たらログに出すだけ（将来の自前スクリプト用）
-		class SettingSink : public RE::BSTEventSink<SKSE::ModCallbackEvent>, public RE::BSTEventSink<RE::MenuOpenCloseEvent>
+		// ESP には MCM Helper の MCM_ConfigBase をそのまま付けている）
+		class SettingSink : public RE::BSTEventSink<RE::MenuOpenCloseEvent>
 		{
 		public:
-			RE::BSEventNotifyControl ProcessEvent(const SKSE::ModCallbackEvent* a_event, RE::BSTEventSource<SKSE::ModCallbackEvent>*) override
-			{
-				if (a_event && a_event->eventName == "MiniSkirt_SettingChanged") {
-					logger::info("MCM で設定が変わった（{}）。メニューを閉じたら反映する", a_event->strArg.c_str());
-				}
-				return RE::BSEventNotifyControl::kContinue;
-			}
-
 			RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent* a_event, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override
 			{
 				if (a_event && a_event->menuName == RE::LoadingMenu::MENU_NAME) {
@@ -1524,7 +1553,7 @@ namespace Probe
 					if (!a_event->opening) {
 						g_loadingClosedMs = NowMs();
 					}
-					logger::info("読み込み画面が{}（NPC の書き換えは、閉じて 2 秒たつまで待つ）", a_event->opening ? "開いた" : "閉じた");
+					logger::debug("読み込み画面が{}（NPC の書き換えは、閉じて 2 秒たつまで待つ）", a_event->opening ? "開いた" : "閉じた");
 				}
 				if (a_event && !a_event->opening && a_event->menuName == RE::JournalMenu::MENU_NAME) {
 					SKSE::GetTaskInterface()->AddTask([] { ApplySettings(); });
@@ -1534,12 +1563,6 @@ namespace Probe
 		};
 		SettingSink g_settingSink;
 
-		// 通知が来ないゲルダ（ACHR 000D16E1、元 000C247E）とフィアナ（000D16E2、元 000D16DD）の調査用
-		bool IsWatched(RE::FormID a_id)
-		{
-			return a_id == 0x000D16E1 || a_id == 0x000D16E2 || a_id == 0x000C247E || a_id == 0x000D16DD;
-		}
-
 		class Sink : public RE::BSTEventSink<RE::TESObjectLoadedEvent>,
 					 public RE::BSTEventSink<RE::TESEquipEvent>,
 					 public RE::BSTEventSink<RE::TESCellAttachDetachEvent>,
@@ -1548,10 +1571,6 @@ namespace Probe
 		public:
 			RE::BSEventNotifyControl ProcessEvent(const RE::TESObjectLoadedEvent* a_event, RE::BSTEventSource<RE::TESObjectLoadedEvent>*) override
 			{
-				if (a_event && IsWatched(a_event->formID)) {
-					auto f = RE::TESForm::LookupByID(a_event->formID);
-					logger::info("通知（無条件）: 読み込みイベント {:08X} loaded={} 形={}", a_event->formID, a_event->loaded, f ? static_cast<int>(f->GetFormType()) : -1);
-				}
 				if (a_event && !a_event->loaded) {
 					Band::Forget(a_event->formID);
 				}
@@ -1561,7 +1580,7 @@ namespace Probe
 						if (auto a = form->As<RE::Actor>()) {
 							auto base = a->GetActorBase();
 							if (base && !a->IsPlayerRef()) {
-								logger::info("読み込み: {} NPC {} ({:08X}、元 {:08X}) 子供={} 3D={}", base->GetSex() == RE::SEX::kFemale ? "女性" : "女性でない", a->GetDisplayFullName(), id,
+								logger::debug("読み込み: {} NPC {} ({:08X}、元 {:08X}) 子供={} 3D={}", base->GetSex() == RE::SEX::kFemale ? "女性" : "女性でない", a->GetDisplayFullName(), id,
 									base->GetFormID(), a->IsChild(), a->Get3D() != nullptr);
 							}
 						}
@@ -1572,7 +1591,7 @@ namespace Probe
 				return RE::BSEventNotifyControl::kContinue;
 			}
 
-			// セルにアタッチされた女性 NPC を拾う（読み込みの通知が来ない NPC の取りこぼし対策。調査用ログ付き）
+			// セルにアタッチされた女性 NPC を拾う（読み込みの通知が来ない NPC の取りこぼし対策）
 			static void OnAttach(const char* a_kind, RE::TESObjectREFR* a_ref, bool a_attached)
 			{
 				if (!a_ref) {
@@ -1584,9 +1603,6 @@ namespace Probe
 				}
 				const auto id = a->GetFormID();
 				auto       base = a->GetActorBase();
-				if (IsWatched(id) || (base && IsWatched(base->GetFormID()))) {
-					logger::info("通知（{}）: {} ({:08X}、元 {:08X}) attached={} 3D={}", a_kind, a->GetDisplayFullName(), id, base ? base->GetFormID() : 0, a_attached, a->Get3D() != nullptr);
-				}
 				if (!a_attached || !base || base->GetSex() != RE::SEX::kFemale || a->IsChild()) {
 					return;
 				}
@@ -1594,7 +1610,7 @@ namespace Probe
 				if (g_genOf.find(id) != g_genOf.end() || !s_seen.insert(id).second) {
 					return;
 				}
-				logger::info("通知（{}）: 女性 NPC {} ({:08X}) がアタッチされた。処理に回す", a_kind, a->GetDisplayFullName(), id);
+				logger::debug("通知（{}）: 女性 NPC {} ({:08X}) がアタッチされた。処理に回す", a_kind, a->GetDisplayFullName(), id);
 				Enqueue(1500, id);
 			}
 
@@ -1630,7 +1646,7 @@ namespace Probe
 					return RE::BSEventNotifyControl::kContinue;  // 3D が無ければ読み込みのときに処理する
 				}
 				const auto id = actor->GetFormID();
-				logger::info("装備の変更: {:08X} の体スロット {} ({:08X}) {}", id, armor->GetName(), armor->GetFormID(), a_event->equipped ? "装備" : "解除");
+				logger::debug("装備の変更: {:08X} の体スロット {} ({:08X}) {}", id, armor->GetName(), armor->GetFormID(), a_event->equipped ? "装備" : "解除");
 				Enqueue(1500, id);
 				return RE::BSEventNotifyControl::kContinue;
 			}
@@ -1659,11 +1675,13 @@ namespace Probe
 	}
 #endif
 
-	// プラグイン読み込み時（ゲームの初期化より前）: 設定を読み、帯ファイルを先に書き出す
+	// プラグイン読み込み時（ゲームの初期化より前）: 設定を読む
 	void Early()
 	{
 		LoadCfg();
-		Band::EarlyPrepare(g_cfg.bandTop);
+		// 1.3.2 までが起動のたびに書いていた体の一覧（もう使わない）
+		std::error_code ec;
+		std::filesystem::remove("Data\\SKSE\\Plugins\\MiniSkirt_bodies.txt", ec);
 	}
 
 	int TargetHotkey() { return g_cfg.targetHotkey; }
@@ -1764,9 +1782,6 @@ namespace Probe
 			src->AddEventSink<RE::TESCellAttachDetachEvent>(&g_sink);
 			src->AddEventSink<RE::TESMoveAttachDetachEvent>(&g_sink);
 			logger::info("TESObjectLoadedEvent を購読した");
-		}
-		if (auto mod = SKSE::GetModCallbackEventSource()) {
-			mod->AddEventSink(&g_settingSink);
 		}
 		if (auto ui = RE::UI::GetSingleton()) {
 			ui->AddEventSink<RE::MenuOpenCloseEvent>(&g_settingSink);
