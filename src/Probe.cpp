@@ -1134,7 +1134,7 @@ namespace Probe
 				auto       text = std::format("結果: {} の{} {}{}: {}、帯 {}/{}、体型モーフ {} 個", a_job.who, g_armorMode ? "鎧" : "服", a_job.armor ? a_job.armor->GetName() : "?", from,
 					g_skirts.empty() ? std::string("スカートが無い（縮めない）") :
 					g_anyCut         ? std::format("{} を切った（裾 z={:.1f}）", names, g_hemNew < 1e8f ? g_hemNew : g_curHem) :
-					                   std::format("{} は切る所が無い（丈より短い）", names),
+					                   std::format("{} は切る所が無い（元の裾が目標の丈より上）", names),
 					st.attached, st.total, morphs);
 				if (Changed(g_lastResult, a_job.id, text)) {
 					logger::info("{}", text);
