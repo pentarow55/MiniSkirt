@@ -75,6 +75,9 @@ namespace EnvLog
 			GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
 			dir = std::filesystem::path(exe).parent_path();
 			gameDir = Lower(Utf8(dir.wstring()));
+			if (!gameDir.empty() && gameDir.back() != '\\') {
+				gameDir += '\\';  // 「…\Skyrim」が「…\Skyrim Special Edition\」に一致しないように
+			}
 		}
 		std::vector<std::string> gfx;  // ゲームのフォルダに置かれた描画の差し替え（ENB・ReShade など）
 		for (const auto& m : mods) {
@@ -99,13 +102,15 @@ namespace EnvLog
 			std::string full, light;
 			const auto  nFull = dh->GetLoadedModCount();
 			const auto  nLight = dh->GetLoadedLightModCount();
-			for (std::uint32_t i = 0; i < nFull; ++i) {
-				if (auto f = dh->GetLoadedMods()[i]) {
+			const auto  mods = dh->GetLoadedMods();
+			const auto  lightMods = dh->GetLoadedLightMods();
+			for (std::uint32_t i = 0; mods && i < nFull; ++i) {
+				if (auto f = mods[i]) {
 					full += std::format("{}{:02X} {}", full.empty() ? "" : ", ", i, f->GetFilename());
 				}
 			}
-			for (std::uint32_t i = 0; i < nLight; ++i) {
-				if (auto f = dh->GetLoadedLightMods()[i]) {
+			for (std::uint32_t i = 0; lightMods && i < nLight; ++i) {
+				if (auto f = lightMods[i]) {
 					light += std::format("{}FE{:03X} {}", light.empty() ? "" : ", ", i, f->GetFilename());
 				}
 			}

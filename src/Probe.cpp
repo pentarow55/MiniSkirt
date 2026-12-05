@@ -1439,7 +1439,7 @@ namespace Probe
 				s_sumUs += us;
 				s_maxUs = (std::max)(s_maxUs, static_cast<long long>(us));
 				if (++s_calls == 120) {  // 30 秒ごと
-					logger::debug("すぐの確認の負荷: 1 回平均 {} µs、最大 {} µs（縮めた NPC {} 人、タイマーのスレッド）", s_sumUs / s_calls, s_maxUs, g_skirtActors.size());
+					logger::debug("すぐの確認の負荷: 1 回平均 {} µs、最大 {} µs（縮めた NPC {} 人、タイマーで待ってから SKSE のタスクで実行）", s_sumUs / s_calls, s_maxUs, g_skirtActors.size());
 					s_sumUs = s_maxUs = 0;
 					s_calls = 0;
 				}
@@ -1729,8 +1729,12 @@ namespace Probe
 			RE::BSEventNotifyControl ProcessEvent(const RE::TESObjectLoadedEvent* a_event, RE::BSTEventSource<RE::TESObjectLoadedEvent>*) override
 			{
 				if (a_event && !a_event->loaded) {
-					Band::Forget(a_event->formID);
-					Verts::ForgetActor(a_event->formID);
+					// 控えの消去は、処理（ApplyToActor・Verts::Sweep）と同じタスクの列に回す。この通知が処理と別のスレッドから来ても
+					// 同じ map を同時に触らないように（鍵の無い std::map）
+					SKSE::GetTaskInterface()->AddTask([id = a_event->formID] {
+						Band::Forget(id);
+						Verts::ForgetActor(id);
+					});
 				}
 				if (a_event && a_event->loaded) {
 					const auto id = a_event->formID;
