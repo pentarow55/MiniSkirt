@@ -102,10 +102,10 @@ namespace EnvLog
 			std::string full, light;
 			const auto  nFull = dh->GetLoadedModCount();
 			const auto  nLight = dh->GetLoadedLightModCount();
-			const auto  mods = dh->GetLoadedMods();
+			const auto  fullMods = dh->GetLoadedMods();
 			const auto  lightMods = dh->GetLoadedLightMods();
-			for (std::uint32_t i = 0; mods && i < nFull; ++i) {
-				if (auto f = mods[i]) {
+			for (std::uint32_t i = 0; fullMods && i < nFull; ++i) {
+				if (auto f = fullMods[i]) {
 					full += std::format("{}{:02X} {}", full.empty() ? "" : ", ", i, f->GetFilename());
 				}
 			}

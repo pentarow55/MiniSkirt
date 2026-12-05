@@ -1731,10 +1731,12 @@ namespace Probe
 				if (a_event && !a_event->loaded) {
 					// 控えの消去は、処理（ApplyToActor・Verts::Sweep）と同じタスクの列に回す。この通知が処理と別のスレッドから来ても
 					// 同じ map を同時に触らないように（鍵の無い std::map）
-					SKSE::GetTaskInterface()->AddTask([id = a_event->formID] {
-						Band::Forget(id);
-						Verts::ForgetActor(id);
-					});
+					if (auto tasks = SKSE::GetTaskInterface()) {
+						tasks->AddTask([id = a_event->formID] {
+							Band::Forget(id);
+							Verts::ForgetActor(id);
+						});
+					}
 				}
 				if (a_event && a_event->loaded) {
 					const auto id = a_event->formID;
