@@ -775,7 +775,7 @@ namespace Probe
 			walk(a_root);
 			int restored = 0;
 			for (auto& [geo, buf] : bufs) {
-				restored += Verts::Refresh(geo, buf, a_actor);
+				restored += Verts::Refresh(geo, buf, a_actor, a_root);
 			}
 			if (restored) {
 				logger::debug("  {}: 3D が作り直されて消した頂点（NaN・1 点に集めた頂点）が残っていたので、覚えておいた元に戻した（頂点 {} 個）", a_who, restored);
@@ -1314,6 +1314,8 @@ namespace Probe
 		{
 			if (!GameBusy()) {
 				static std::map<RE::FormID, std::chrono::steady_clock::time_point> s_sent;
+				static long long s_sumUs = 0, s_maxUs = 0;
+				static int       s_calls = 0;
 				const auto now = std::chrono::steady_clock::now();
 				for (const auto id : std::vector<RE::FormID>(g_skirtActors.begin(), g_skirtActors.end())) {
 					auto actor = RE::TESForm::LookupByID<RE::Actor>(id);
@@ -1338,8 +1340,34 @@ namespace Probe
 					Enqueue(0, id);
 				}
 				std::erase_if(s_sent, [now](const auto& a_kv) { return now - a_kv.second > std::chrono::seconds(10); });
+				const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - now).count();
+				s_sumUs += us;
+				s_maxUs = (std::max)(s_maxUs, static_cast<long long>(us));
+				if (++s_calls == 120) {  // 30 秒ごと
+					logger::debug("すぐの確認の負荷: 1 回平均 {} µs、最大 {} µs（縮めた NPC {} 人、タイマーのスレッド）", s_sumUs / s_calls, s_maxUs, g_skirtActors.size());
+					s_sumUs = s_maxUs = 0;
+					s_calls = 0;
+				}
 			}
 			Later(250, [] { QuickWatch(); });
+		}
+
+		// 早めに 1 回（0.3 秒後。服の 3D が付いていればすぐ縮む）と、付くのが遅いときのために 1.5 秒後にもう 1 回。
+		// どちらの回も、もう縮めて帯も付いていれば（すぐの確認や前の回で済んでいれば）省く（同じ処理を何度もしない）
+		void EnqueueSoonAndLater(RE::FormID a_id)
+		{
+			for (const int ms : { 300, 1500 }) {
+				Later(ms, [a_id] {
+					auto a = RE::TESForm::LookupByID<RE::Actor>(a_id);
+					if (a && a->Get3D() && g_skirtActors.contains(a_id)) {
+						const auto st = Band::Check(a, false);
+						if (st.known && st.rootSame && st.attached >= st.total && CountShortened(a, true) > 0) {
+							return;
+						}
+					}
+					Enqueue(0, a_id);
+				});
+			}
 		}
 
 		void ProcessAndCheck(RE::FormID a_id, std::function<void()> a_after)
@@ -1619,7 +1647,7 @@ namespace Probe
 							}
 						}
 						// 装備の 3D が付くのを少し待ってから、ゲームの主スレッドで処理する
-						Enqueue(1500, id);
+						EnqueueSoonAndLater(id);
 					}
 				}
 				return RE::BSEventNotifyControl::kContinue;
@@ -1681,9 +1709,7 @@ namespace Probe
 				}
 				const auto id = actor->GetFormID();
 				logger::debug("装備の変更: {:08X} の体スロット {} ({:08X}) {}", id, armor->GetName(), armor->GetFormID(), a_event->equipped ? "装備" : "解除");
-				// 早めに 1 回（服の 3D が付いていればすぐ縮む。新しい服のロングが 1.5 秒見えていた）、付くのが遅いときのために 1.5 秒後にもう 1 回
-				Enqueue(300, id);
-				Enqueue(1500, id);
+				EnqueueSoonAndLater(id);  // 新しい服のロングが 1.5 秒見えていた
 				return RE::BSEventNotifyControl::kContinue;
 			}
 		};

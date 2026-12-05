@@ -24,11 +24,13 @@
 #include "PCH.h"
 
 #include "Band.h"
+#include "BodyMorph.h"
 #include "DevFlags.h"
 #include "Overrides.h"
 #include "TargetMenu.h"
 
 #include <chrono>
+#include <d3d11.h>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -88,6 +90,98 @@ namespace DebugCmd
 				auto ref = player->PlaceObjectAtMe(base, false);
 				logger::info("デバッグコマンド: {:08X} を出した → 参照 {:08X}", id, ref ? ref->GetFormID() : 0u);
 				Result(std::format("spawn {:08X} {:08X}", id, ref ? ref->GetFormID() : 0u));
+			} else if (a_line.rfind("@vstat ", 0) == 0) {
+				// @vstat <NPC の参照> <形の名前>  形の頂点の写し（CPU）と GPU のバッファを読み比べ、NaN・法線 0・食い違いを数えてログへ
+				std::istringstream ss(a_line.substr(7));
+				std::string        hex, name;
+				ss >> hex >> name;
+				auto actor = RE::TESForm::LookupByID<RE::Actor>(static_cast<RE::FormID>(std::stoul(hex, nullptr, 16)));
+				auto root = actor ? actor->Get3D(false) : nullptr;
+				auto r = RE::BSGraphics::Renderer::GetSingleton();
+				auto dev = r ? reinterpret_cast<ID3D11Device*>(r->GetRuntimeData().forwarder) : nullptr;
+				auto ctx = r ? reinterpret_cast<ID3D11DeviceContext*>(r->GetRuntimeData().context) : nullptr;
+				int  shapes = 0;
+				if (root && dev && ctx) {
+					RE::BSVisit::TraverseScenegraphGeometries(root, [&](RE::BSGeometry* g) {
+						if (name != g->name.c_str()) {
+							return RE::BSVisit::BSVisitControl::kContinue;
+						}
+						auto skin = g->GetGeometryRuntimeData().skinInstance.get();
+						auto part = skin ? skin->skinPartition.get() : nullptr;
+						if (!part) {
+							return RE::BSVisit::BSVisitControl::kContinue;
+						}
+						++shapes;
+						const auto n = part->vertexCount;
+						for (std::uint32_t i = 0; i < part->numPartitions; ++i) {
+							auto b = part->partitions[i].buffData;
+							if (!b || !b->rawVertexData) {
+								continue;
+							}
+							auto       desc = b->vertexDesc;
+							const auto stride = desc.GetSize();
+							const auto offN = desc.HasFlag(RE::BSGraphics::Vertex::VF_NORMAL) ? desc.GetAttributeOffset(RE::BSGraphics::Vertex::VA_NORMAL) : 0u;
+							auto       stat = [&](const std::uint8_t* a_d, int& a_nan, int& a_zero, float& a_zmin) {
+								a_nan = a_zero = 0;
+								a_zmin = 1e9f;
+								for (std::uint32_t v = 0; v < n; ++v) {
+									const auto* p = a_d + static_cast<std::size_t>(v) * stride;
+									const float z = reinterpret_cast<const float*>(p)[2];
+									if (std::isnan(z)) {
+										++a_nan;
+										continue;
+									}
+									a_zmin = (std::min)(a_zmin, z);
+									if (offN && p[offN] == 0 && p[offN + 1] == 0 && p[offN + 2] == 0) {
+										++a_zero;
+									}
+								}
+							};
+							int   cn, cz, gn = -1, gz = -1, diff = -1;
+							float czmin, gzmin = 0.0f;
+							stat(b->rawVertexData, cn, cz, czmin);
+							auto vb = reinterpret_cast<ID3D11Buffer*>(b->vertexBuffer);
+							if (vb) {
+								D3D11_BUFFER_DESC bd{};
+								vb->GetDesc(&bd);
+								D3D11_BUFFER_DESC sd = bd;
+								sd.Usage = D3D11_USAGE_STAGING;
+								sd.BindFlags = 0;
+								sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+								sd.MiscFlags = 0;
+								ID3D11Buffer* st = nullptr;
+								if (SUCCEEDED(dev->CreateBuffer(&sd, nullptr, &st)) && st) {
+									ctx->CopyResource(st, vb);
+									D3D11_MAPPED_SUBRESOURCE m{};
+									if (SUCCEEDED(ctx->Map(st, 0, D3D11_MAP_READ, 0, &m))) {
+										const auto* gd = static_cast<const std::uint8_t*>(m.pData);
+										if (bd.ByteWidth >= static_cast<UINT>(n) * stride) {
+											stat(gd, gn, gz, gzmin);
+											diff = 0;
+											for (std::uint32_t v = 0; v < n; ++v) {
+												diff += std::memcmp(gd + static_cast<std::size_t>(v) * stride, b->rawVertexData + static_cast<std::size_t>(v) * stride, stride) ? 1 : 0;
+											}
+										}
+										ctx->Unmap(st, 0);
+									}
+									st->Release();
+								}
+							}
+							logger::info("vstat {} [{}] 区画 {} buf {} vb {} 頂点 {}: CPU NaN {} 法線0 {} zmin {:.1f} / GPU NaN {} 法線0 {} zmin {:.1f} / 食い違う頂点 {}", hex, name, i,
+								static_cast<const void*>(b), static_cast<const void*>(vb), n, cn, cz, czmin, gn, gz, gzmin, diff);
+						}
+						return RE::BSVisit::BSVisitControl::kContinue;
+					});
+				}
+				Result(std::format("vstat {} {} shapes={}", hex, name, shapes));
+			} else if (a_line.rfind("@morph ", 0) == 0) {
+				// @morph <NPC の参照> <モーフ名> <値>  SKEE の体型モーフを当てる（値 0 で外す）
+				std::istringstream ss(a_line.substr(7));
+				std::string        a, name;
+				float              v = 0.0f;
+				ss >> a >> name >> v;
+				auto actor = RE::TESForm::LookupByID<RE::Actor>(static_cast<RE::FormID>(std::stoul(a, nullptr, 16)));
+				Result(std::format("morph {} {} {} {}", a, name, v, BodyMorph::DevSetMorph(actor, name, v) ? "ok" : "failed"));
 			} else if (a_line.rfind("@on ", 0) == 0) {
 				std::istringstream ss(a_line.substr(4));
 				std::string        hex;

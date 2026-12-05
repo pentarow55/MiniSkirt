@@ -7,6 +7,7 @@
 // そこで、最後に自分が書いた中身のハッシュも覚え、いまの中身と同じときだけ「自分が書き換えた物」とみなす
 // （違えば古い記録なので捨てる。違う物に元を書き戻して壊さない）。
 
+#include "BodyMorph.h"
 #include "DevFlags.h"
 
 #include <d3d11.h>
@@ -295,6 +296,15 @@ namespace Verts
 	// 面（インデックス）を見ない鍵（頂点の数・大きさ・位置と皮の重みを除いた中身）の控え。NPC を問わない。
 	// 面のハッシュまで含む鍵（TopoKey）で見つからなかったときの最後の手段
 	inline std::map<std::uint64_t, std::vector<std::uint8_t>> g_pristineByVerts;
+	// 元を覚えたときの、その NPC の体型モーフ（SKEE）。元から丸ごと戻すとき、今のモーフとの差だけを当て直す
+	inline std::map<std::pair<std::uint32_t, std::uint64_t>, BodyMorph::Snapshot> g_pristineMorph;
+	inline std::map<std::uint64_t, BodyMorph::Snapshot>                           g_pristineMorphByVerts;
+
+	inline BodyMorph::Snapshot MorphOf(std::uint32_t a_actor)
+	{
+		auto actor = BodyMorph::Available() ? RE::TESForm::LookupByID<RE::Actor>(a_actor) : nullptr;
+		return actor ? BodyMorph::Query(actor) : BodyMorph::Snapshot{};
+	}
 
 	inline std::uint64_t BoneOrderHash(RE::NiSkinInstance* a_skin)
 	{
@@ -405,8 +415,82 @@ namespace Verts
 		return false;
 	}
 
+	// 切った跡（NaN の頂点・1 点に集めた頂点）がある頂点の写しを、覚えた元から丸ごと戻す。体型モーフは、元を覚えたときと今の差だけを当て直す。
+	// 跡の頂点だけを戻すと、別の NPC が切ったあとの写し（RaceMenu があると NPC ごとに服の写しが作られる）では、滑らせた裾・別の NPC の体型モーフ・
+	// 区画ごとに食い違う写しが残り、裾の高さを誤って求めて裾より下の布が残った（裾が黒くなる。Nexus の報告、2026-12-05 に 1.5.97 + RaceMenu で再現）。
+	// 跡が無ければ何もしない（-1）。戻したら頂点の数
+	inline int RestoreWhole(RE::BSGeometry* a_geo, RE::BSGraphics::TriShape* a_b, std::uint32_t a_n, const std::vector<std::uint8_t>& a_org,
+		const BodyMorph::Snapshot& a_orgMorph, std::uint32_t a_actor, RE::NiAVObject* a_root, const char* a_how)
+	{
+		auto       desc = a_b->vertexDesc;
+		const auto stride = desc.GetSize();
+		const bool skinned = desc.HasFlag(RE::BSGraphics::Vertex::VF_SKINNED);
+		const auto off = skinned ? desc.GetAttributeOffset(RE::BSGraphics::Vertex::VA_SKINNING) : 0u;
+		bool       traces = false;
+		for (std::uint32_t v = 0; v < a_n && !traces; ++v) {
+			const auto* cur = a_b->rawVertexData + static_cast<std::size_t>(v) * stride;
+			if (std::isnan(reinterpret_cast<const float*>(cur)[2])) {
+				traces = true;
+			} else if (skinned && off + 12 <= stride) {
+				const auto*   org = a_org.data() + static_cast<std::size_t>(v) * stride;
+				std::uint16_t w[4];
+				std::memcpy(w, cur + off, 8);
+				traces = w[0] == 0x3C00 && w[1] == 0 && w[2] == 0 && w[3] == 0 && cur[off + 8] == 0 && std::memcmp(cur + off, org + off, 12) != 0;
+			}
+		}
+		if (!traces) {
+			return -1;
+		}
+		const auto t0 = std::chrono::steady_clock::now();
+		std::vector<std::uint8_t> data = a_org;
+		// 体型モーフの差（今 − 元を覚えたとき）
+		BodyMorph::Snapshot diff;
+		{
+			const auto                   now = MorphOf(a_actor);
+			std::map<std::string, float> d;
+			for (const auto& e : now.morphs) {
+				d[e.name] += e.value;
+			}
+			for (const auto& e : a_orgMorph.morphs) {
+				d[e.name] -= e.value;
+			}
+			for (const auto& [name, v] : d) {
+				if (std::fabs(v) > 1e-4f) {
+					diff.morphs.push_back({ name, v });
+				}
+			}
+			diff.hash = diff.morphs.empty() ? 0ull : 1ull;
+		}
+		int   moved = 0;
+		float maxMove = 0.0f;
+		if (!diff.empty()) {
+			// 服に BODYTRI が無い・この shape が .tri に無いなら、SKEE もこの shape を動かさないので、差を当てる物は無い
+			const auto tri = a_root ? BodyMorph::FindBodyTri(a_root, a_geo) : std::string{};
+			if (!tri.empty()) {
+				std::vector<std::array<float, 3>> pos(a_n);
+				std::vector<char>                 hit(a_n, 0);
+				for (std::uint32_t v = 0; v < a_n; ++v) {
+					std::memcpy(pos[v].data(), data.data() + static_cast<std::size_t>(v) * stride, 12);
+				}
+				if (BodyMorph::ApplyToPositions(tri, a_geo->name.c_str(), diff, pos, hit, moved, maxMove)) {
+					for (std::uint32_t v = 0; v < a_n; ++v) {
+						if (hit[v]) {
+							std::memcpy(data.data() + static_cast<std::size_t>(v) * stride, pos[v].data(), 12);
+						}
+					}
+				}
+			}
+		}
+		std::memcpy(a_b->rawVertexData, data.data(), data.size());
+		auto skin = a_geo->GetGeometryRuntimeData().skinInstance.get();
+		Upload(a_b, a_n, skin ? skin->skinPartition.get() : nullptr);
+		logger::debug("    切った跡のある頂点の写しを {} から丸ごと戻した（NPC {:08X}、頂点 {} 個、体型モーフの差 {} 種で {} 個を最大 {:.2f} 動かした、{} µs）", a_how, a_actor, a_n,
+			diff.morphs.size(), moved, maxMove, std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+		return static_cast<int>(a_n);
+	}
+
 	// 記録の無い頂点: まだ書き換えていなければ元として覚える。書き換えの痕（NaN の頂点・1 点に集めた頂点）があれば、その頂点だけを覚えた元に戻す。戻した頂点の数
-	inline int Refresh(RE::BSGeometry* a_geo, RE::BSGraphics::TriShape* a_b, std::uint32_t a_actor)
+	inline int Refresh(RE::BSGeometry* a_geo, RE::BSGraphics::TriShape* a_b, std::uint32_t a_actor, RE::NiAVObject* a_root = nullptr)
 	{
 		auto skin = a_geo->GetGeometryRuntimeData().skinInstance.get();
 		auto part = skin ? skin->skinPartition.get() : nullptr;
@@ -424,24 +508,37 @@ namespace Verts
 		// 同じ服の NPC は頂点バッファを共有することがあり、後から処理される NPC は「初めて見る」ときにはもう別の NPC が切ったあと
 		// （＝この NPC の元は記録できない）。なので、元は NPC を問わない控えにも必ず持ち、この NPC の元が無ければそれで戻す
 		const std::vector<std::uint8_t>* src = nullptr;
+		const BodyMorph::Snapshot*       srcMorph = nullptr;
 		const char*                      how = "";
 		bool                             own = false;
+		static const BodyMorph::Snapshot kNoMorph{};
+		auto                             morphAt = [](auto& a_map, const auto& a_k) {
+            auto m = a_map.find(a_k);
+            return m != a_map.end() ? &m->second : &kNoMorph;
+		};
 		if (auto it = g_pristine.find(key); it != g_pristine.end()) {
 			src = &it->second;
+			srcMorph = morphAt(g_pristineMorph, key);
 			own = true;
 		} else if (auto gt = g_pristine.find(std::make_pair(0u, key.second)); gt != g_pristine.end()) {
 			src = &gt->second;
+			srcMorph = morphAt(g_pristineMorph, gt->first);
 			how = "別 NPC の元（面あり）";
 		} else if (auto jt = g_pristineByVerts.find(vkey); jt != g_pristineByVerts.end()) {
 			src = &jt->second;
+			srcMorph = morphAt(g_pristineMorphByVerts, vkey);
 			how = "別 NPC の元（頂点のみ）";
 		}
 		if (!src) {
 			if (!HasNaN(a_b, n)) {
+				const auto morph = MorphOf(a_actor);
 				g_pristine[key].assign(a_b->rawVertexData, a_b->rawVertexData + bytes);
-				logger::debug("    元を覚えた: NPC {:08X}、頂点 {}、面ありの鍵 {:016X}", a_actor, n, key.second);
-				g_pristine.try_emplace(std::make_pair(0u, key.second)).first->second.assign(a_b->rawVertexData, a_b->rawVertexData + bytes);
-				g_pristineByVerts.try_emplace(vkey).first->second.assign(a_b->rawVertexData, a_b->rawVertexData + bytes);
+				g_pristineMorph[key] = morph;
+				logger::debug("    元を覚えた: NPC {:08X}、頂点 {}、面ありの鍵 {:016X}（体型モーフ {} 種）", a_actor, n, key.second, morph.morphs.size());
+				g_pristine[std::make_pair(0u, key.second)].assign(a_b->rawVertexData, a_b->rawVertexData + bytes);
+				g_pristineMorph[std::make_pair(0u, key.second)] = morph;
+				g_pristineByVerts[vkey].assign(a_b->rawVertexData, a_b->rawVertexData + bytes);
+				g_pristineMorphByVerts[vkey] = morph;
 			} else {
 				logger::debug("    元が無い: 切られた頂点（NaN）を渡されたが、覚えた元が見つからない（頂点 {}、NPC {:08X}、面ありの鍵 {:016X}）", n, a_actor, key.second);
 			}
@@ -450,6 +547,9 @@ namespace Verts
 		const std::vector<std::uint8_t>& orgv = *src;
 		if (orgv.size() != bytes) {
 			return 0;
+		}
+		if (const int whole = RestoreWhole(a_geo, a_b, n, orgv, *srcMorph, a_actor, a_root, own ? "この NPC の元" : how); whole >= 0) {
+			return whole;
 		}
 		auto       desc = a_b->vertexDesc;
 		const auto stride = desc.GetSize();
@@ -471,21 +571,13 @@ namespace Verts
 			}
 			return l < 0.5f || l > 1.6f;
 		};
-		// 元と向きが大きく違う（体型モーフでは起きない 70 度以上の違い）
-		auto turned = [](const std::uint8_t* a_c, const std::uint8_t* a_o) {
-			float d = 0.0f;
-			for (int i = 0; i < 3; ++i) {
-				d += (a_c[i] / 127.5f - 1.0f) * (a_o[i] / 127.5f - 1.0f);
-			}
-			return d < 0.34f;
-		};
 		int fixedDir = 0;
 		for (std::uint32_t v = 0; v < n; ++v) {
 			auto*       cur = a_b->rawVertexData + static_cast<std::size_t>(v) * stride;
 			const auto* org = orgv.data() + static_cast<std::size_t>(v) * stride;
 			bool        nan = std::isnan(reinterpret_cast<const float*>(cur)[2]);
 			if (hasNorm && offNorm + 4 <= stride &&
-				(badDir(cur + offNorm) || turned(cur + offNorm, org + offNorm) || (hasTan && offTan + 4 <= stride && badDir(cur + offTan)))) {
+				(badDir(cur + offNorm) || (hasTan && offTan + 4 <= stride && badDir(cur + offTan)))) {
 				if (fixedDir < 3) {
 					logger::debug("    壊れた法線・接線: 頂点 {} 法線 {:02X} {:02X} {:02X} {:02X} 接線 {:02X} {:02X} {:02X} {:02X}（元 {:02X} {:02X} {:02X}）", v, cur[offNorm],
 						cur[offNorm + 1], cur[offNorm + 2], cur[offNorm + 3], hasTan ? cur[offTan] : 0, hasTan ? cur[offTan + 1] : 0, hasTan ? cur[offTan + 2] : 0,
@@ -542,6 +634,7 @@ namespace Verts
 		} else if (!own) {
 			// 別 NPC の元と比べて書き換えの痕が無い＝この NPC の元がそのまま見えている。この NPC の元として覚える（体型モーフの位置も含めて）
 			g_pristine[key].assign(a_b->rawVertexData, a_b->rawVertexData + bytes);
+			g_pristineMorph[key] = MorphOf(a_actor);
 			logger::debug("    元を覚えた: NPC {:08X}、頂点 {}、面ありの鍵 {:016X}（別 NPC の元と同じ・痕なし）", a_actor, n, key.second);
 		}
 		return restored;
