@@ -42,6 +42,8 @@ add_commonlibsse_plugin(
 	SOURCES
 		src/PCH.h
 		src/main.cpp
+		src/EnvLog.h
+		src/EnvLog.cpp
 		src/Skirt.h
 		src/Probe.cpp
 		src/Band.h

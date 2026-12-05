@@ -28,6 +28,7 @@
 #include "DevFlags.h"
 #include "Overrides.h"
 #include "TargetMenu.h"
+#include "Verts.h"
 
 #include <chrono>
 #include <d3d11.h>
@@ -174,6 +175,10 @@ namespace DebugCmd
 					});
 				}
 				Result(std::format("vstat {} {} shapes={}", hex, name, shapes));
+			} else if (a_line.rfind("@sweeplimit ", 0) == 0) {
+				// @sweeplimit <MB>  使われていない頂点の書き換えの記録をいくつまで残すか（試験用。既定 32）
+				Verts::g_unusedLimit = static_cast<std::size_t>(std::stod(a_line.substr(12)) * 1024.0 * 1024.0);
+				Result(std::format("sweeplimit {} bytes", Verts::g_unusedLimit));
 			} else if (a_line.rfind("@morph ", 0) == 0) {
 				// @morph <NPC の参照> <モーフ名> <値>  SKEE の体型モーフを当てる（値 0 で外す）
 				std::istringstream ss(a_line.substr(7));

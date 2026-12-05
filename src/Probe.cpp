@@ -234,6 +234,17 @@ namespace Probe
 		bool                  g_pants = false;      // 肌でない shape で脚が分かれている物（ズボン・脚甲）があったか。あれば、スカートの中が素肌でない（下にズボンをはいている）ので対象外。服も鎧も
 		bool                  g_armorMode = false;  // いま処理中の NPC の体スロットが鎧（MCM で鎧も対象にしているとき）。判定の広がりを問わない
 		std::vector<RE::BSGeometry*> g_skirts;     // いま処理中の NPC のスカートの shape
+		// ログを小さく保つ: NPC ごとに前に書いた内容を覚え、同じなら普段のログ（info）には書かない（3D の作り直しのたびの再処理で同じ行が並んだ）
+		std::unordered_map<RE::FormID, std::string> g_lastHead, g_lastResult;
+		bool                                        Changed(std::unordered_map<RE::FormID, std::string>& a_map, RE::FormID a_id, std::string a_text)
+		{
+			auto& last = a_map[a_id];
+			if (last == a_text) {
+				return false;
+			}
+			last = std::move(a_text);
+			return true;
+		}
 		float                        g_hemNew = 1e9f;  // いま処理中の NPC の縮めたあとの裾の高さ（いちばん低いもの）
 		// 判定だけの回にかかった時間（マイクロ秒）: 袖の見分け・形の判定・ズボンの検出。重さを確かめるためにログに出す
 		long long g_usSleeve = 0, g_usAnalyze = 0, g_usTubes = 0;
@@ -962,7 +973,14 @@ namespace Probe
 				return false;
 			}
 			const std::string who = std::format("{} ({:08X})", actor->GetDisplayFullName(), a_id);
-			logger::info("女性 NPC: {} 衣服: {} ({:08X}) 丈: {:.0f}%", who, armor->GetName(), armor->GetFormID(), resolved.lengthPct);
+			{
+				auto head = std::format("女性 NPC: {} 衣服: {} ({:08X}) 丈: {:.0f}%", who, armor->GetName(), armor->GetFormID(), resolved.lengthPct);
+				if (Changed(g_lastHead, a_id, head)) {
+					logger::info("{}", head);
+				} else {
+					logger::debug("{}（もう一度）", head);
+				}
+			}
 			g_seen.insert(a_id);
 			// NPC 個別設定がある場合は、同じ服を着ている他 NPC へ波及しないよう頂点バッファを分離する
 			if (resolved.hasNpcRule) {
@@ -1094,6 +1112,33 @@ namespace Probe
 			a_job.us[a_k] = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
 			if (a_k == 3) {
 				logger::debug("  処理の内訳（段ごと）: 判定・帯 {} µs、縮め {} µs、A ライン {} µs、押し出し {} µs", a_job.us[0], a_job.us[1], a_job.us[2], a_job.us[3]);
+				// 結果を 1 行で（利用者のログから、どの NPC がどうなったかを読めるように）。前と同じなら書かない
+				std::string names;
+				for (auto g : g_skirts) {
+					names += std::format("{}[{}]", names.empty() ? "" : " ", g->name.c_str());
+				}
+				const auto st = Band::Check(actor, false);
+				const auto morphs = BodyMorph::Available() ? BodyMorph::Query(actor).morphs.size() : 0;
+				// 服の出どころ: 服（ARMO）を最後に書き換えたプラグイン・見た目（ARMA）のプラグインと女性の nif。どの MOD の服で起きたかをログから分かるように
+				std::string from;
+				{
+					auto fileOf = [](const RE::TESForm* a_f) {
+						auto f = a_f ? a_f->GetFile(-1) : nullptr;
+						return f ? std::string(f->GetFilename()) : std::string("?");
+					};
+					auto& biped = actor->GetCurrentBiped();
+					auto  arma = biped ? biped->objects[RE::BIPED_OBJECT::kBody].addon : nullptr;
+					from = std::format("（{:08X} {}、見た目 {} {}）", a_job.armor ? a_job.armor->GetFormID() : 0u, fileOf(a_job.armor), fileOf(arma),
+						arma ? arma->bipedModels[RE::SEXES::kFemale].model.c_str() : "?");
+				}
+				auto       text = std::format("結果: {} の{} {}{}: {}、帯 {}/{}、体型モーフ {} 個", a_job.who, g_armorMode ? "鎧" : "服", a_job.armor ? a_job.armor->GetName() : "?", from,
+					g_skirts.empty() ? std::string("スカートが無い（縮めない）") :
+					g_anyCut         ? std::format("{} を切った（裾 z={:.1f}）", names, g_hemNew < 1e8f ? g_hemNew : g_curHem) :
+					                   std::format("{} は切る所が無い（丈より短い）", names),
+					st.attached, st.total, morphs);
+				if (Changed(g_lastResult, a_job.id, text)) {
+					logger::info("{}", text);
+				}
 			}
 		}
 
@@ -1277,6 +1322,53 @@ namespace Probe
 
 		// 縮めた NPC の 3D が作り直されていないか、2 秒ごとに調べる（作り直しは登場の 3 秒後・30 秒後だけでなく、あとからも起きる。
 		// 作り直された 3D は元のロングに戻っていて、設定を変えて全員を処理し直すまで直らなかった）
+		// 使われていない頂点の書き換えの記録を消す（Verts::Sweep）。読み込み中の NPC の 3D にある頂点の写しを集めて渡す
+		void SweepVerts(bool a_report)
+		{
+			if (Verts::g_map.empty() && !a_report) {
+				return;
+			}
+			const auto                      t0 = std::chrono::steady_clock::now();
+			std::unordered_set<const void*> live;
+			auto                            add = [&live](RE::Actor* a_actor) {
+				if (!a_actor) {
+					return;
+				}
+				for (const bool first : { false, true }) {
+					auto root = a_actor->Get3D(first);
+					if (!root) {
+						continue;
+					}
+					RE::BSVisit::TraverseScenegraphGeometries(root, [&live](RE::BSGeometry* a_geo) {
+						auto skin = a_geo->GetGeometryRuntimeData().skinInstance.get();
+						auto part = skin ? skin->skinPartition.get() : nullptr;
+						if (part) {
+							for (std::uint32_t i = 0; i < part->numPartitions; ++i) {
+								live.insert(part->partitions[i].buffData);
+							}
+						}
+						return RE::BSVisit::BSVisitControl::kContinue;
+					});
+				}
+			};
+			if (auto pl = RE::ProcessLists::GetSingleton()) {
+				for (auto& h : pl->highActorHandles) {
+					add(h.get().get());
+				}
+			}
+			for (const auto id : g_skirtActors) {
+				add(RE::TESForm::LookupByID<RE::Actor>(id));
+			}
+			const auto r = Verts::Sweep(live);
+			const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+			constexpr double mb = 1024.0 * 1024.0;
+			if (a_report || r.erased) {
+				logger::info("頂点の控え: 書き換えの記録 {} 件 {:.1f} MB（使われていない {} 件 {:.1f} MB、今回消した {} 件 {:.1f} MB）、元の控え NPC・服ごと {} 件・中身ごと {} 件 {:.1f} MB（{} µs）",
+					r.entries, r.bytes / mb, r.unused, r.unusedBytes / mb, r.erased, r.erasedBytes / mb, Verts::g_pristine.size(), Verts::g_pristineByVerts.size(),
+					Verts::PristineBytes() / mb, us);
+			}
+		}
+
 		void Tick()
 		{
 			if (GameBusy()) {
@@ -1289,6 +1381,9 @@ namespace Probe
 			}
 			if (++s_ticks % 30 == 0) {
 				logger::info("生存確認: 縮めた NPC {} 人", g_skirtActors.size());  // ゲームが止まったとき、このプラグインが動いていたかを見分ける
+			}
+			if (s_ticks % 15 == 7) {
+				SweepVerts(s_ticks % 150 == 7);  // 30 秒ごと。記録の数は 5 分ごとにログへ
 			}
 			for (const auto id : std::vector<RE::FormID>(g_skirtActors.begin(), g_skirtActors.end())) {
 				auto actor = RE::TESForm::LookupByID<RE::Actor>(id);
@@ -1635,6 +1730,7 @@ namespace Probe
 			{
 				if (a_event && !a_event->loaded) {
 					Band::Forget(a_event->formID);
+					Verts::ForgetActor(a_event->formID);
 				}
 				if (a_event && a_event->loaded) {
 					const auto id = a_event->formID;

@@ -1,6 +1,7 @@
 #include "PCH.h"
 
 #include "BodyMorph.h"
+#include "EnvLog.h"
 #include "Layout.h"
 
 namespace Probe
@@ -58,6 +59,7 @@ namespace
 		}
 		if (a_msg->type == SKSE::MessagingInterface::kDataLoaded) {
 			logger::info("データの読み込み完了 (kDataLoaded)");
+			EnvLog::Write();
 			BodyMorph::Init();  // 念のため（kPostPostLoad 未発火環境向け）
 			Probe::Install();
 #ifdef MINISKIRT_DEVTOOLS

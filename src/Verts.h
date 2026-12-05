@@ -22,6 +22,7 @@
 #include <map>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace Verts
@@ -46,9 +47,11 @@ namespace Verts
 		float                     hemNew{ 0.0f };      // 縮めたあとの裾の高さ
 		std::vector<float>        sleeve;              // 頂点ごとの袖の度合い（0〜1）。縮め・広がり・押し出しをこの分だけ止める
 		std::vector<char>         dead;                // 切り捨てた布の頂点（縁の頂点の位置に重ねてある）。動かさない
+		std::uint32_t             seen{ 0 };           // 最後に読み込み中の NPC の 3D で見つかった掃除の回（Sweep）。古い物から消す
 	};
 
 	inline std::unordered_map<const void*, Entry> g_map;
+	inline std::uint32_t                          g_sweepNo{ 1 };  // 掃除（Sweep）の回
 
 	inline std::uint64_t Hash(const std::uint8_t* a_p, std::size_t a_n)
 	{
@@ -138,6 +141,7 @@ namespace Verts
 		const auto n = Bytes(a_b, a_count);
 		auto&      e = g_map[a_b];
 		e = Entry{};
+		e.seen = g_sweepNo;
 		e.orig.assign(a_b->rawVertexData, a_b->rawVertexData + n);
 		e.sealed = Hash(a_b->rawVertexData, n);
 		e.quick = QuickHash(a_b->rawVertexData, n);
@@ -304,6 +308,85 @@ namespace Verts
 	{
 		auto actor = BodyMorph::Available() ? RE::TESForm::LookupByID<RE::Actor>(a_actor) : nullptr;
 		return actor ? BodyMorph::Query(actor) : BodyMorph::Snapshot{};
+	}
+
+	// ---- 控えが増え続けないように ----
+	// 書き換えの記録（g_map）と元の控え（g_pristine）は 1 つ数百 KB。前は消さなかったので、会った NPC × 服の数だけ増え続けた（ISSUES 2026-12-03）。
+	// NPC ごとの控えは、その NPC が読み込みから外れたら消す（また現れたら、服ごとの控え {0, 鍵} と体型モーフの差で戻せる。RestoreWhole）。
+	// 服ごとの控え（{0, 鍵}・g_pristineByVerts）は服の種類の数までしか増えないので残す。
+	// 書き換えの記録は、読み込み中のどの NPC の 3D にも無い物を、合計が上限を超えた分だけ古い物から消す。
+	// すぐには消さない: NPC が外れても、ゲームが覚えているモデルの頂点の写しが書き換え済みのまま次の NPC に使われることがある
+	// （消したあとでそうなっても、切った跡があれば Refresh が控えから戻す）
+	inline std::size_t g_unusedLimit = 32u << 20;  // 使われていない書き換えの記録の上限（バイト）。開発用の @sweeplimit で変えられる
+
+	inline std::size_t PristineBytes()
+	{
+		std::size_t n = 0;
+		for (const auto& [k, v] : g_pristine) {
+			n += v.size();
+		}
+		for (const auto& [k, v] : g_pristineByVerts) {
+			n += v.size();
+		}
+		return n;
+	}
+
+	// その NPC だけの元の控えを消す。消した数
+	inline int ForgetActor(std::uint32_t a_actor)
+	{
+		if (!a_actor) {
+			return 0;
+		}
+		int n = 0;
+		for (auto it = g_pristine.lower_bound({ a_actor, 0ull }); it != g_pristine.end() && it->first.first == a_actor;) {
+			it = g_pristine.erase(it);
+			++n;
+		}
+		for (auto it = g_pristineMorph.lower_bound({ a_actor, 0ull }); it != g_pristineMorph.end() && it->first.first == a_actor;) {
+			it = g_pristineMorph.erase(it);
+		}
+		return n;
+	}
+
+	struct SweepResult
+	{
+		std::size_t entries{ 0 }, bytes{ 0 }, unused{ 0 }, unusedBytes{ 0 }, erased{ 0 }, erasedBytes{ 0 };
+	};
+
+	// a_live: 読み込み中の NPC の 3D にある頂点の写し。そこに無い書き換えの記録を、合計が g_unusedLimit を超えた分だけ古い順に消す
+	inline SweepResult Sweep(const std::unordered_set<const void*>& a_live)
+	{
+		SweepResult r;
+		const auto  no = ++g_sweepNo;
+		const auto&                     live = a_live;
+		std::vector<std::pair<std::uint32_t, const void*>> unused;
+		for (auto& [b, e] : g_map) {
+			++r.entries;
+			r.bytes += e.orig.size();
+			if (live.contains(b)) {
+				e.seen = no;
+			} else {
+				++r.unused;
+				r.unusedBytes += e.orig.size();
+				unused.emplace_back(e.seen, b);
+			}
+		}
+		if (r.unusedBytes > g_unusedLimit) {
+			std::sort(unused.begin(), unused.end());
+			auto left = r.unusedBytes;
+			for (const auto& [seen, b] : unused) {
+				if (left <= g_unusedLimit) {
+					break;
+				}
+				auto it = g_map.find(b);
+				const auto sz = it->second.orig.size();
+				g_map.erase(it);
+				left -= sz;
+				++r.erased;
+				r.erasedBytes += sz;
+			}
+		}
+		return r;
 	}
 
 	inline std::uint64_t BoneOrderHash(RE::NiSkinInstance* a_skin)
