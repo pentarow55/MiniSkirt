@@ -1308,6 +1308,40 @@ namespace Probe
 			Later(2000, [] { Tick(); });
 		}
 
+		// 3D の作り直しだけを 0.25 秒ごとに見る（軽い確認だけ）。2 秒ごとの Tick だけだと、作り直してから縮め直すまで
+		// 最大 2 秒ロングのまま見え、歩き出しで 3D を作り直す環境では「ロング⇔ミニのちらつき」になった（Nexus の報告、2026-12-05）
+		void QuickWatch()
+		{
+			if (!GameBusy()) {
+				static std::map<RE::FormID, std::chrono::steady_clock::time_point> s_sent;
+				const auto now = std::chrono::steady_clock::now();
+				for (const auto id : std::vector<RE::FormID>(g_skirtActors.begin(), g_skirtActors.end())) {
+					auto actor = RE::TESForm::LookupByID<RE::Actor>(id);
+					if (!actor || !actor->Get3D()) {
+						continue;
+					}
+					// 服の 3D がまだ付いていない（作り直しの途中）なら次の回に見る。付く前に処理すると「縮める服が無い」で見張りから外れる
+					auto& biped = actor->GetCurrentBiped();
+					if (!biped || !biped->objects[RE::BIPED_OBJECT::kBody].partClone) {
+						continue;
+					}
+					if (const auto it = s_sent.find(id); it != s_sent.end() && now - it->second < std::chrono::milliseconds(1500)) {
+						continue;  // 回したばかり（段を分けて処理している途中）
+					}
+					const auto st = Band::Check(actor, false);
+					if (CountShortened(actor, true) > 0 && !(st.known && (!st.rootSame || st.attached < st.total))) {
+						continue;
+					}
+					s_sent[id] = now;
+					logger::info("すぐの確認: {} ({:08X}) の 3D が作り直された／帯が外れたので、もう一度処理する（根が同じ={} 帯 {}/{}）", actor->GetDisplayFullName(), id,
+						st.rootSame ? "はい" : "いいえ", st.attached, st.total);
+					Enqueue(0, id);
+				}
+				std::erase_if(s_sent, [now](const auto& a_kv) { return now - a_kv.second > std::chrono::seconds(10); });
+			}
+			Later(250, [] { QuickWatch(); });
+		}
+
 		void ProcessAndCheck(RE::FormID a_id, std::function<void()> a_after)
 		{
 			ProcessActor(a_id, [a_id, a_after](bool a_completed) {
@@ -1647,6 +1681,8 @@ namespace Probe
 				}
 				const auto id = actor->GetFormID();
 				logger::debug("装備の変更: {:08X} の体スロット {} ({:08X}) {}", id, armor->GetName(), armor->GetFormID(), a_event->equipped ? "装備" : "解除");
+				// 早めに 1 回（服の 3D が付いていればすぐ縮む。新しい服のロングが 1.5 秒見えていた）、付くのが遅いときのために 1.5 秒後にもう 1 回
+				Enqueue(300, id);
 				Enqueue(1500, id);
 				return RE::BSEventNotifyControl::kContinue;
 			}
@@ -1775,6 +1811,7 @@ namespace Probe
 		TargetMenu::Install();
 		Band::Prepare(g_cfg.bandTop, g_cfg.freezeJiggle);
 		Later(5000, [] { Tick(); });
+		Later(5250, [] { QuickWatch(); });
 		Underwear::Prepare();
 		if (auto src = RE::ScriptEventSourceHolder::GetSingleton()) {
 			src->AddEventSink<RE::TESObjectLoadedEvent>(&g_sink);

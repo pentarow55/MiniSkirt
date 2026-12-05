@@ -33,6 +33,9 @@ namespace BodyMorph
 	// 署名ハッシュのみ取得する（定期チェック用）
 	std::uint64_t Hash(RE::Actor* a_actor);
 
+	// 開発用: SKEE で NPC に体型モーフを当てる（値 0 で外す）。SKEE が無ければ false
+	bool DevSetMorph(RE::Actor* a_actor, const std::string& a_name, float a_value);
+
 	// NiAVObject ツリー（または指定 geometry）から "BODYTRI" の NiStringExtraData を探して相対パスを返す
 	std::string FindBodyTri(RE::NiAVObject* a_root, RE::BSGeometry* a_geo = nullptr);
 

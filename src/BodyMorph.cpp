@@ -475,6 +475,20 @@ namespace BodyMorph
 		return Query(a_actor).hash;
 	}
 
+	bool DevSetMorph(RE::Actor* a_actor, const std::string& a_name, float a_value)
+	{
+		if (!g_iface || !a_actor) {
+			return false;
+		}
+		if (a_value == 0.0f) {
+			g_iface->ClearMorph(a_actor, a_name.c_str(), "MiniSkirtDev");
+		} else {
+			g_iface->SetMorph(a_actor, a_name.c_str(), "MiniSkirtDev", a_value);
+		}
+		g_iface->ApplyBodyMorphs(a_actor, true);
+		return true;
+	}
+
 	std::string FindBodyTri(RE::NiAVObject* a_root, RE::BSGeometry* a_geo)
 	{
 		if (auto found = ExtractBodyTriFromObj(a_geo); !found.empty()) {

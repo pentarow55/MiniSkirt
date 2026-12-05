@@ -456,10 +456,48 @@ namespace Verts
 		const bool skinned = desc.HasFlag(RE::BSGraphics::Vertex::VF_SKINNED);
 		const auto off = skinned ? desc.GetAttributeOffset(RE::BSGraphics::Vertex::VA_SKINNING) : 0u;
 		int        restored = 0;
+		// 体型モーフ（SKEE）は当て直すときに位置から法線・接線を計算し直す。切った頂点（NaN）が残ったまま計算されると、
+		// 隣の頂点の法線・接線が壊れ（長さが 1 でない）、裾が真っ黒に描かれる（Nexus の報告、2026-12-05 に 1.5.97 + RaceMenu で再現）。
+		// 位置を戻すだけでは直らないので、壊れた法線・接線は元の物に戻す
+		const bool hasNorm = desc.HasFlag(RE::BSGraphics::Vertex::VF_NORMAL);
+		const auto offNorm = hasNorm ? desc.GetAttributeOffset(RE::BSGraphics::Vertex::VA_NORMAL) : 0u;
+		const bool hasTan = desc.HasFlag(RE::BSGraphics::Vertex::VF_TANGENT);
+		const auto offTan = hasTan ? desc.GetAttributeOffset(RE::BSGraphics::Vertex::VA_BINORMAL) : 0u;
+		auto badDir = [](const std::uint8_t* a_p) {
+			float l = 0.0f;
+			for (int i = 0; i < 3; ++i) {
+				const float c = a_p[i] / 127.5f - 1.0f;
+				l += c * c;
+			}
+			return l < 0.5f || l > 1.6f;
+		};
+		// 元と向きが大きく違う（体型モーフでは起きない 70 度以上の違い）
+		auto turned = [](const std::uint8_t* a_c, const std::uint8_t* a_o) {
+			float d = 0.0f;
+			for (int i = 0; i < 3; ++i) {
+				d += (a_c[i] / 127.5f - 1.0f) * (a_o[i] / 127.5f - 1.0f);
+			}
+			return d < 0.34f;
+		};
+		int fixedDir = 0;
 		for (std::uint32_t v = 0; v < n; ++v) {
 			auto*       cur = a_b->rawVertexData + static_cast<std::size_t>(v) * stride;
 			const auto* org = orgv.data() + static_cast<std::size_t>(v) * stride;
 			bool        nan = std::isnan(reinterpret_cast<const float*>(cur)[2]);
+			if (hasNorm && offNorm + 4 <= stride &&
+				(badDir(cur + offNorm) || turned(cur + offNorm, org + offNorm) || (hasTan && offTan + 4 <= stride && badDir(cur + offTan)))) {
+				if (fixedDir < 3) {
+					logger::debug("    壊れた法線・接線: 頂点 {} 法線 {:02X} {:02X} {:02X} {:02X} 接線 {:02X} {:02X} {:02X} {:02X}（元 {:02X} {:02X} {:02X}）", v, cur[offNorm],
+						cur[offNorm + 1], cur[offNorm + 2], cur[offNorm + 3], hasTan ? cur[offTan] : 0, hasTan ? cur[offTan + 1] : 0, hasTan ? cur[offTan + 2] : 0,
+						hasTan ? cur[offTan + 3] : 0, org[offNorm], org[offNorm + 1], org[offNorm + 2]);
+				}
+				std::memcpy(cur + offNorm, org + offNorm, 4);
+				if (hasTan && offTan + 4 <= stride) {
+					std::memcpy(cur + offTan, org + offTan, 4);
+				}
+				++fixedDir;
+				++restored;
+			}
 			bool        collapsed = false;
 			if (skinned && off + 12 <= stride) {
 				std::uint16_t w[4];
@@ -492,6 +530,9 @@ namespace Verts
 					++restored;
 				}
 			}
+		}
+		if (fixedDir) {
+			logger::info("    壊れた法線・接線を元に戻した: {} 頂点（NPC {:08X}。体型モーフが切った頂点のまま計算し直した跡）", fixedDir, a_actor);
 		}
 		if (restored) {
 			Upload(a_b, n, part);
